@@ -1,6 +1,7 @@
+import { parseControlId } from '../lib/courseUtils'
 import type { Control, ControlType, MapPoint } from '../types'
 import type { SetState, GetState, StoreHelpers } from './types'
-import { defaultControlLabel, parseControlId } from '../lib/courseUtils'
+import { defaultControlLabel } from '../lib/courseUtils'
 
 function nextControlCode(controls: Control[], skipCodes?: number[]): number {
   const used = new Set(controls.filter(c => c.type === 'control').map(c => c.code))
