@@ -1,6 +1,6 @@
 import type { Control, Course, CourseType, CourseControl, RaceClass, EventSpec, FinishType, MapPoint } from '../types'
 import type { SetState, GetState, StoreHelpers } from './types'
-import { defaultControlLabel, generateAllPermutations, IOF_PURPLE, unitsPerMm } from '../lib/courseUtils'
+import { defaultControlLabel, syncLoopVariations, IOF_PURPLE, unitsPerMm } from '../lib/courseUtils'
 import { getSymbolDims, symbolScaleFactor, controlSymbolRadiusMm, resolveSpec } from '../lib/symbolSpec'
 
 function insertBeforeFinish(course: Course, controls: Control[], entries: CourseControl[]) {
@@ -164,6 +164,7 @@ export function createCoursesSlice(set: SetState, get: GetState, h: StoreHelpers
         const c = p.courses.find(c => c.id === courseId)
         if (!c) return false
         insertBeforeFinish(c, p.controls, [{ id: crypto.randomUUID(), controlId }])
+        syncLoopVariations(c)
       }, label)
     },
 
@@ -224,6 +225,7 @@ export function createCoursesSlice(set: SetState, get: GetState, h: StoreHelpers
         }
         if (regulars.length > 0) {
           insertBeforeFinish(c, p.controls, regulars.map(ctrl => ({ id: crypto.randomUUID(), controlId: ctrl.id })))
+          syncLoopVariations(c)
         }
       }, `Add controls to ${course.name}`)
     },
@@ -239,6 +241,7 @@ export function createCoursesSlice(set: SetState, get: GetState, h: StoreHelpers
         const c = p.courses.find(c => c.id === courseId)
         if (!c) return false
         c.controls = c.controls.filter(cc => cc.id !== courseControlId)
+        syncLoopVariations(c)
       }, lbl)
     },
 
@@ -248,6 +251,7 @@ export function createCoursesSlice(set: SetState, get: GetState, h: StoreHelpers
         const c = p.courses.find(c => c.id === courseId)
         if (!c) return false
         c.controls = controls
+        syncLoopVariations(c)
       }, `Reorder controls ${cName}`)
     },
 
@@ -391,14 +395,7 @@ export function createCoursesSlice(set: SetState, get: GetState, h: StoreHelpers
         if (!course.loops) course.loops = []
         const existing = course.loops.findIndex(l => l.forkControlId === forkControlId)
         if (existing >= 0) {
-          const loopId = course.loops[existing].id
           course.loops.splice(existing, 1)
-          if (course.loops.length === 0) course.loops = undefined
-          if (course.variations) {
-            course.variations = course.variations
-              .map(v => ({ ...v, loopOrders: v.loopOrders.filter(lo => lo.loopId !== loopId) }))
-            if (course.variations.every(v => v.loopOrders.length === 0)) course.variations = undefined
-          }
         } else {
           const forkCount = course.controls.filter(cc => cc.controlId === forkControlId).length
           if (forkCount < 3) return false
@@ -406,8 +403,8 @@ export function createCoursesSlice(set: SetState, get: GetState, h: StoreHelpers
           const names = Array.from({ length: branchCount }, (_, i) => String.fromCharCode(65 + i))
           const loop = { id: crypto.randomUUID(), forkControlId, branchNames: names }
           course.loops.push(loop)
-          course.variations = generateAllPermutations(course)
         }
+        syncLoopVariations(course)
       }, 'Toggle loop')
     },
 
@@ -423,14 +420,7 @@ export function createCoursesSlice(set: SetState, get: GetState, h: StoreHelpers
           )
         )
         if (existing >= 0) {
-          const loopId = course.loops[existing].id
           course.loops.splice(existing, 1)
-          if (course.loops.length === 0) course.loops = undefined
-          if (course.variations) {
-            course.variations = course.variations
-              .map(v => ({ ...v, loopOrders: v.loopOrders.filter(lo => lo.loopId !== loopId) }))
-            if (course.variations.every(v => v.loopOrders.length === 0)) course.variations = undefined
-          }
         } else {
           const forkIds = new Set([forkControlId, forkControlId2])
           const forkIndices: number[] = []
@@ -442,8 +432,8 @@ export function createCoursesSlice(set: SetState, get: GetState, h: StoreHelpers
           const names = Array.from({ length: branchCount }, (_, i) => String.fromCharCode(65 + i))
           const loop = { id: crypto.randomUUID(), forkControlId, forkControlId2, branchNames: names }
           course.loops.push(loop)
-          course.variations = generateAllPermutations(course)
         }
+        syncLoopVariations(course)
       }, 'Toggle phi loop')
     },
 

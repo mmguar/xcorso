@@ -184,8 +184,9 @@ export function exportIofXml(project: Project): string {
     const course = project.courses.find(c => c.id === rc.courseId)
     if (!course) continue
 
-    if (course.relayLegs && course.variations && course.variations.length > 0) {
-      for (const v of course.variations) {
+    const expanded = !!course.variations?.length && !!course.loops?.length
+    if (expanded && course.relayLegs && course.variations!.some(v => v.relayLeg != null)) {
+      for (const v of course.variations!) {
         if (v.relayLeg == null) continue
         const lines = [
           '    <ClassCourseAssignment>',
@@ -202,7 +203,11 @@ export function exportIofXml(project: Project): string {
       const lines = [
         '    <ClassCourseAssignment>',
         `      <ClassName>${xmlEscape(rc.name)}</ClassName>`,
-        `      <CourseName>${xmlEscape(course.name)}</CourseName>`,
+        // A looped course is exported only as its variations, so there is no
+        // course by its own name — the family stands for all of them.
+        expanded
+          ? `      <CourseFamily>${xmlEscape(course.name)}</CourseFamily>`
+          : `      <CourseName>${xmlEscape(course.name)}</CourseName>`,
       ]
       if (rc.competitors != null) lines.push(`      <NumberOfCompetitors>${rc.competitors}</NumberOfCompetitors>`)
       lines.push('    </ClassCourseAssignment>')

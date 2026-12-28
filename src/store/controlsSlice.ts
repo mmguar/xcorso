@@ -2,7 +2,7 @@ import { parseControlId } from '../lib/courseUtils'
 import type { Control, ControlType, MapPoint } from '../types'
 import type { SetState, GetState, StoreHelpers } from './types'
 import type { Suggestion } from '../lib/mapFeatures'
-import { defaultControlLabel } from '../lib/courseUtils'
+import { defaultControlLabel, syncLoopVariations } from '../lib/courseUtils'
 
 // A close point/line feature is the control feature even when the control is
 // also inside an area (every control is inside *some* area). Only flag
@@ -77,6 +77,10 @@ export function createControlsSlice(_set: SetState, get: GetState, h: StoreHelpe
         const course = p.courses.find(c => c.id === courseId)
         if (course) {
           course.controls.forEach(cc => { if (cc.controlId === controlId) cc.controlId = newControl.id })
+          course.loops?.forEach(l => {
+            if (l.forkControlId === controlId) l.forkControlId = newControl.id
+            if (l.forkControlId2 === controlId) l.forkControlId2 = newControl.id
+          })
         }
       }, `Split control ${code}`)
       return ok ? newControl : null
@@ -99,6 +103,7 @@ export function createControlsSlice(_set: SetState, get: GetState, h: StoreHelpe
         p.controls = p.controls.filter(c => c.id !== id)
         p.courses.forEach(course => {
           course.controls = course.controls.filter(cc => cc.controlId !== id)
+          syncLoopVariations(course)
         })
       }, `Delete ${defaultControlLabel(ctrl)}`)
       if (!ok) return

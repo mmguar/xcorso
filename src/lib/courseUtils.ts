@@ -259,6 +259,50 @@ export function generateAllPermutations(course: Course): CourseVariation[] {
   })
 }
 
+/**
+ * Bring loops and variations back in line with `course.controls`. Must run
+ * after every change to a course's controls or loops: branches are derived from
+ * the fork visits, so a stale loop drops branches or repeats the fork in the
+ * exported variations. Drops loops with fewer than two branches. Variations
+ * whose branch orders survive keep their id and relay leg.
+ * Mutates the (draft) course in place.
+ */
+export function syncLoopVariations(course: Course): void {
+  if (!course.loops) return
+  const visits = (id: string) => course.controls.filter(cc => cc.controlId === id).length
+  const loops: CourseLoop[] = []
+  for (const loop of course.loops) {
+    const first = visits(loop.forkControlId)
+    const second = loop.forkControlId2 ? visits(loop.forkControlId2) : 0
+    const branches = first + second - 1
+    if (branches < 2 || first === 0 || (loop.forkControlId2 && second === 0)) continue
+    loops.push(loop.branchNames.length === branches ? loop : {
+      ...loop,
+      branchNames: Array.from({ length: branches }, (_, i) => String.fromCharCode(65 + i)),
+    })
+  }
+  if (loops.length === 0) {
+    course.loops = undefined
+    course.variations = undefined
+    return
+  }
+  course.loops = loops
+
+  const key = (v: CourseVariation) => loops
+    .map(l => v.loopOrders.find(lo => lo.loopId === l.id)?.order.join(',') ?? '-')
+    .join('|')
+  const previous = new Map<string, CourseVariation>()
+  for (const v of course.variations ?? []) {
+    const k = key(v)
+    // Removing a loop merges variations: prefer one that has a relay leg.
+    if (!previous.has(k) || (previous.get(k)!.relayLeg == null && v.relayLeg != null)) previous.set(k, v)
+  }
+  course.variations = generateAllPermutations(course).map(v => {
+    const old = previous.get(key(v))
+    return old ? { ...v, id: old.id, ...(old.relayLeg != null ? { relayLeg: old.relayLeg } : {}) } : v
+  })
+}
+
 export function clueSheetHiddenRestartView(
   controls: CourseControl[],
   breaks: number[] | undefined,

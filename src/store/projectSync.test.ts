@@ -156,6 +156,67 @@ describe('cloud sync', () => {
   })
 })
 
+describe('first sync', () => {
+  beforeEach(() => useStore.setState({ cloudUser: { userId: 'u', email: 'a@example.com' } }))
+
+  it('reuses the cloud project when the first upload failed', async () => {
+    let created = 0, uploadOk = false
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url === '/api/projects') return Response.json({ id: `cloud-${++created}` })
+      if (!uploadOk) return Response.json({}, { status: 500 })
+      return Response.json({ hash: 'h', version: 1 })
+    })
+    await store().syncProject()
+    expect(store().syncStatus).toBe('error')
+    uploadOk = true
+    await store().syncProject()
+    expect(store().syncStatus).toBe('synced')
+    expect(created).toBe(1)
+    expect(syncMeta().cloudId).toBe('cloud-1')
+  })
+
+  it.each(['syncProject', 'saveSnapshot'] as const)('%s never contacts the server for non-OCAD maps', async (action) => {
+    const fetchSpy = vi.fn()
+    vi.stubGlobal('fetch', fetchSpy)
+    const project = makeProject()
+    project.map.type = 'pdf'
+    useStore.setState({ project })
+    await store()[action]()
+    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(store().syncStatus).toBe('idle')
+  })
+})
+
+describe('map file', () => {
+  const georef = { easting: 1, northing: 2, utmZone: 32, hemisphere: 'N' as const, angleDeg: 0 }
+
+  it('undo and redo across a replacement keep the new bounds and georeference', () => {
+    store().setMapGeoref(georef)
+    store().addControl('control', { x: 1, y: 1 })
+    store().addControl('control', { x: 2, y: 2 })
+    store().undo()
+    store().replaceMapFile('b.ocd', 'ocad', new ArrayBuffer(8))
+    expect(store().project!.map.georef).toBeUndefined()
+    store().setMapDimensions(999, 888, -50, -60)
+    store().setMapGeoref({ ...georef, easting: 7 })
+    const expected = { filename: 'b.ocd', width: 999, height: 888, originX: -50, originY: -60, georef: { easting: 7 } }
+    store().undo()
+    expect(store().project!.controls).toHaveLength(0)
+    expect(store().project!.map).toMatchObject(expected)
+    store().redo()
+    store().redo()
+    expect(store().project!.controls).toHaveLength(2)
+    expect(store().project!.map).toMatchObject(expected)
+  })
+
+  it('PDF calibration gives the true map scale', () => {
+    // 100 mm on paper = 1 km → 1:10000; the PDF is rendered at 3 px per point.
+    const px = 100 / 25.4 * 72 * 3
+    store().setMapScaleMeasurement({ x: 0, y: 0 }, { x: px, y: 0 }, 1000, 3)
+    expect(store().project!.map.scale).toBe(10000)
+  })
+})
+
 describe('Score-O export', () => {
   function scoreXml(points?: number, scorePoints?: number) {
     const p = makeProject()
