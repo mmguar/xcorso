@@ -1,3 +1,4 @@
+import { parseControlId } from '../lib/courseUtils'
 import type { Control, ControlType, MapPoint } from '../types'
 import type { SetState, GetState, StoreHelpers } from './types'
 import type { Suggestion } from '../lib/mapFeatures'
@@ -106,17 +107,26 @@ export function createControlsSlice(_set: SetState, get: GetState, h: StoreHelpe
       }))
     },
 
-    updateControlCode: (id: string, code: number) => {
+    updateControlId: (id: string, text: string) => {
       const { project } = get()
-      if (!project) return
-      const existing = project.controls.find(c => c.id !== id && c.code === code && c.type === 'control')
-      if (existing) return
-      const old = project.controls.find(c => c.id === id)
+      const old = project?.controls.find(c => c.id === id)
+      const parsed = parseControlId(text)
+      if (!project || !old || !parsed) return
+      const newId = 'label' in parsed ? parsed.label : String(parsed.code)
+      if (newId === defaultControlLabel(old)) return
+      // IDs are compared as displayed (and exported), across all types.
+      const key = newId.toUpperCase()
+      if (project.controls.some(c => c.id !== id && defaultControlLabel(c).toUpperCase() === key)) return
       h.mutateProject(p => {
         const c = p.controls.find(c => c.id === id)
         if (!c) return false
-        c.code = code
-      }, `Renumber ${old?.code ?? '?'} → ${code}`)
+        if ('label' in parsed) {
+          c.label = parsed.label
+        } else {
+          c.code = parsed.code
+          delete c.label
+        }
+      }, `Renumber ${defaultControlLabel(old)} → ${newId}`)
     },
 
     updateControlLabel: (id: string, label: string) => {
@@ -211,7 +221,8 @@ export function createControlsSlice(_set: SetState, get: GetState, h: StoreHelpe
     reassignControlIds: () => {
       h.mutateProject(p => {
         const skip = new Set(p.skipCodes)
-        const regulars = p.controls.filter(c => c.type === 'control').sort((a, b) => a.code - b.code)
+        // Custom text IDs are left alone; only numbered controls are renumbered.
+        const regulars = p.controls.filter(c => c.type === 'control' && !c.label).sort((a, b) => a.code - b.code)
         let code = 31
         for (const ctrl of regulars) {
           while (skip.has(code)) code++

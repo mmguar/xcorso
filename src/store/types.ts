@@ -104,7 +104,7 @@ export interface AppActions {
   beginMoveControlLabel: (label?: string) => void
   moveControlLabel: (id: string, offset: MapPoint) => void
   deleteControl: (id: string) => void
-  updateControlCode: (id: string, code: number) => void
+  updateControlId: (id: string, text: string) => void
   updateControlLabel: (id: string, label: string) => void
   updateControlPoints: (id: string, points: number | undefined) => void
   updateControlDescription: (id: string, field: string, value: string | undefined) => void
