@@ -34,6 +34,18 @@ export function defaultControlLabel(control: { type: string; code: number; label
   return String(control.code)
 }
 
+/** Parse a user-typed control ID. Digits set the numeric code; anything else is
+ * a custom label. Returns null when invalid: separators are rejected because the
+ * "add controls by code" input splits on them. */
+export function parseControlId(text: string): { code: number } | { label: string } | null {
+  const id = text.trim()
+  if (/^\d+$/.test(id)) {
+    const code = parseInt(id, 10)
+    return code > 0 ? { code } : null
+  }
+  return id && !/[\s,;-]/.test(id) ? { label: id } : null
+}
+
 const DEFAULT_PX_PER_MM = 4
 
 export function unitsPerMm(map: MapConfig): number {

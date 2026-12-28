@@ -74,7 +74,7 @@ export interface Control {
   id: string
   type: ControlType
   code: number               // control unit number (e.g. 31, 32, 33)
-  label?: string             // custom display label (e.g. "S1", "Start A"); defaults to S{code}/F{code}/{code}
+  label?: string             // custom display label (e.g. "S1", "Start A"); overrides code; defaults to S{code}/F{code}/{code}
   points?: number            // point value for Score-O
   position: MapPoint
   description?: ControlDescription
