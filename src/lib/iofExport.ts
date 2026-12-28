@@ -144,8 +144,10 @@ export function exportIofXml(project: Project): string {
       if (idx > 0 && distances.legs[idx - 1] > 0) {
         children.push(`        <LegLength>${Math.round(distances.legs[idx - 1])}</LegLength>`)
       }
-      if (isScore && typeof cc.scorePoints === 'number' && Number.isFinite(cc.scorePoints)) {
-        children.push(`        <Score>${cc.scorePoints}</Score>`)
+      // control.points is what the UI edits; cc.scorePoints only comes from IOF import.
+      const score = control.points ?? cc.scorePoints
+      if (isScore && typeof score === 'number' && Number.isFinite(score)) {
+        children.push(`        <Score>${score}</Score>`)
       }
 
       return [

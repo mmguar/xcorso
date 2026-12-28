@@ -172,6 +172,8 @@ export interface DownloadResult {
 export async function downloadProject(
   cloudId: string,
   localMapHash: string | null,
+  /** false = only the project JSON is needed; mapData stays null. */
+  withMap = true,
 ): Promise<DownloadResult | null> {
   const res = await fetch(`${API}/projects/${cloudId}`, { credentials: 'include' })
   if (!res.ok) return null
@@ -179,9 +181,13 @@ export async function downloadProject(
   const serverMapHash = project.meta.mapHash ?? null
 
   let mapData: ArrayBuffer | null = null
-  if (serverMapHash && serverMapHash !== localMapHash) {
+  if (withMap && serverMapHash && serverMapHash !== localMapHash) {
     const mapRes = await fetch(`${API}/projects/${cloudId}/map/${serverMapHash}`, { credentials: 'include' })
-    if (mapRes.ok) mapData = await mapRes.arrayBuffer()
+    // Fail the whole download: callers fall back to the local map when mapData
+    // is null, and would record it as synced under the server's hash — the next
+    // sync would then push the old map over the new one.
+    if (!mapRes.ok) return null
+    mapData = await mapRes.arrayBuffer()
   }
 
   // Clean the extra field before returning
