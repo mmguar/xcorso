@@ -144,8 +144,10 @@ export function exportIofXml(project: Project): string {
       if (idx > 0 && distances.legs[idx - 1] > 0) {
         children.push(`        <LegLength>${Math.round(distances.legs[idx - 1])}</LegLength>`)
       }
-      if (isScore && typeof cc.scorePoints === 'number' && Number.isFinite(cc.scorePoints)) {
-        children.push(`        <Score>${cc.scorePoints}</Score>`)
+      // control.points is what the UI edits; cc.scorePoints only comes from IOF import.
+      const score = control.points ?? cc.scorePoints
+      if (isScore && typeof score === 'number' && Number.isFinite(score)) {
+        children.push(`        <Score>${score}</Score>`)
       }
 
       return [
@@ -182,8 +184,9 @@ export function exportIofXml(project: Project): string {
     const course = project.courses.find(c => c.id === rc.courseId)
     if (!course) continue
 
-    if (course.relayLegs && course.variations && course.variations.length > 0) {
-      for (const v of course.variations) {
+    const expanded = !!course.variations?.length && !!course.loops?.length
+    if (expanded && course.relayLegs && course.variations!.some(v => v.relayLeg != null)) {
+      for (const v of course.variations!) {
         if (v.relayLeg == null) continue
         const lines = [
           '    <ClassCourseAssignment>',
@@ -200,7 +203,11 @@ export function exportIofXml(project: Project): string {
       const lines = [
         '    <ClassCourseAssignment>',
         `      <ClassName>${xmlEscape(rc.name)}</ClassName>`,
-        `      <CourseName>${xmlEscape(course.name)}</CourseName>`,
+        // A looped course is exported only as its variations, so there is no
+        // course by its own name — the family stands for all of them.
+        expanded
+          ? `      <CourseFamily>${xmlEscape(course.name)}</CourseFamily>`
+          : `      <CourseName>${xmlEscape(course.name)}</CourseName>`,
       ]
       if (rc.competitors != null) lines.push(`      <NumberOfCompetitors>${rc.competitors}</NumberOfCompetitors>`)
       lines.push('    </ClassCourseAssignment>')

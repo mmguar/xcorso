@@ -267,6 +267,7 @@ export function WelcomeScreen({ onProjectLoaded, onAbout, onLogin }: Props) {
         loadProject(
           { ...state.project!, controls: imported.controls, courses: imported.courses, classes: imported.classes },
           state.mapFileData,
+          state.projectId!,
         )
       }
 

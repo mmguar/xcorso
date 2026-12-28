@@ -882,12 +882,14 @@ const layoutDefaultPrintScale = useStore(s => s.project!.layoutDefaults?.printSc
           longPressTimer = setTimeout(() => {
             longPressTimer = null
             longPressFired = true
+            activeDrag = null
             handleGapRightClick(sx, sy, vpRef.current, proj, cid)
           }, 500)
         } else if (state.editor.activeTool === 'bend' && proj && cid) {
           longPressTimer = setTimeout(() => {
             longPressTimer = null
             longPressFired = true
+            activeDrag = null
             handleBendRightClick(sx, sy, vpRef.current, proj, cid)
           }, 500)
         } else if (cid && proj && !proj.locked) {
@@ -896,6 +898,8 @@ const layoutDefaultPrintScale = useStore(s => s.project!.layoutDefaults?.printSc
             longPressTimer = setTimeout(() => {
               longPressTimer = null
               longPressFired = true
+              // Or the next pan would move the control that was just removed.
+              activeDrag = null
               const course = useStore.getState().project?.courses.find(c => c.id === cid)
               if (!course) return
               for (let i = course.controls.length - 1; i >= 0; i--) {
@@ -1534,7 +1538,11 @@ const layoutDefaultPrintScale = useStore(s => s.project!.layoutDefaults?.printSc
         commitLayoutMapCenter()
       }
 
-      if (longPressFired) { longPressFired = false; return }
+      if (longPressFired) {
+        longPressFired = false
+        if (pos.size === 0) multiTouch = false
+        return
+      }
 
       // Other pointers still down: this lift is part of a multi-touch gesture
       // (or an accidental extra finger). Keep all drag state for the remaining
