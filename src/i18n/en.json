@@ -434,6 +434,7 @@
   "controlDesc.fillFilled": "{{count}} filled",
   "controlDesc.fillUnclear": "{{count}} without a clear match",
   "controlDesc.fillEmpty": "{{count}} with nothing nearby",
+  "controlDesc.fillUnsupported": "This map's symbols aren't recognised",
   "common.cancel": "Cancel",
   "common.delete": "Delete",
   "common.reset": "Reset",

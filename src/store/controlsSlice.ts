@@ -183,11 +183,12 @@ export function createControlsSlice(_set: SetState, get: GetState, h: StoreHelpe
     },
 
     // Fills every control without a feature that has a clear match. An explicit
-    // request, so it includes features the user cleared earlier.
+    // request, so it includes features the user cleared earlier. Null when the
+    // map has no symbols we know, so there is nothing to go by.
     bulkAutoFillDescriptions: async () => {
       const index = await get().ensureFeatureIndex()
       const { project } = get()
-      if (!index || !project) return null
+      if (!index?.features.length || !project) return null
       const result = { filled: 0, unclear: 0, empty: 0 }
       const fills = new Map<string, string>()
       for (const c of project.controls) {

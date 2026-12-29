@@ -7,7 +7,7 @@
  */
 
 import type { MapPoint } from '../types'
-import { lookupIsom } from './isomToIof'
+import { lookupIsom, usesOldSymbolSet } from './isomToIof'
 import type { IsomMapping } from './isomToIof'
 import { distance } from './geometry'
 
@@ -101,34 +101,27 @@ export async function buildFeatureIndex(mapFileData: ArrayBuffer): Promise<Featu
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const ocadFile = await readOcad(globalThis.Buffer.from(mapFileData) as any) as any
 
-  // Maps drawn with the older ISOM 2000 / ISSOM 2007 sets use the same numbers
-  // for other things (526 is a building there, a cairn now). No suggestions
-  // are better than wrong ones.
-  const AREA_SYMBOL = 3
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const oldSymbolSet = ocadFile.symbols.some((s: any) => s && Math.floor(s.symNum / 1000) === 526 && s.type === AREA_SYMBOL)
+  const oldSet = usesOldSymbolSet(ocadFile.symbols)
+
+  // The map is drawn as y → -y inside translate(0, minY + maxY) (see
+  // ocad-to-svg.js), and control positions are in that space.
+  const [, minY, , maxY] = ocadFile.getBounds() as number[]
+  const toMapPoint = (c: number[]): MapPoint => ({ x: c[0], y: minY + maxY - c[1] })
 
   const features: IndexedFeature[] = []
-  if (!oldSymbolSet) {
-    // The map is drawn as y → -y inside translate(0, minY + maxY) (see
-    // ocad-to-svg.js), and control positions are in that space.
-    const [, minY, , maxY] = ocadFile.getBounds() as number[]
-    const toMapPoint = (c: number[]): MapPoint => ({ x: c[0], y: minY + maxY - c[1] })
+  const add = (sym: number, kind: IndexedFeature['kind'], rings: number[][][]) => {
+    const mapping = lookupIsom(sym, kind, oldSet)
+    if (!mapping || !rings[0]?.length) return
+    features.push({ isom: Math.floor(sym / 1000), mapping, kind, rings: rings.map(r => r.map(toMapPoint)) })
+  }
 
-    const add = (sym: number, kind: IndexedFeature['kind'], rings: number[][][]) => {
-      const mapping = lookupIsom(sym, kind)
-      if (!mapping || !rings[0]?.length) return
-      features.push({ isom: Math.floor(sym / 1000), mapping, kind, rings: rings.map(r => r.map(toMapPoint)) })
-    }
-
-    const gj = ocadToGeoJson(ocadFile, { applyCrs: false, generateSymbolElements: false, exportHidden: false })
-    for (const { properties: { sym }, geometry: g } of gj.features) {
-      if (g.type === 'Point') add(sym, 'point', [[g.coordinates]])
-      else if (g.type === 'LineString') add(sym, 'line', [g.coordinates])
-      else if (g.type === 'MultiLineString') for (const line of g.coordinates) add(sym, 'line', [line])
-      else if (g.type === 'Polygon') add(sym, 'area', g.coordinates)
-      else if (g.type === 'MultiPolygon') for (const poly of g.coordinates) add(sym, 'area', poly)
-    }
+  const gj = ocadToGeoJson(ocadFile, { applyCrs: false, generateSymbolElements: false, exportHidden: false })
+  for (const { properties: { sym }, geometry: g } of gj.features) {
+    if (g.type === 'Point') add(sym, 'point', [[g.coordinates]])
+    else if (g.type === 'LineString') add(sym, 'line', [g.coordinates])
+    else if (g.type === 'MultiLineString') for (const line of g.coordinates) add(sym, 'line', [line])
+    else if (g.type === 'Polygon') add(sym, 'area', g.coordinates)
+    else if (g.type === 'MultiPolygon') for (const poly of g.coordinates) add(sym, 'area', poly)
   }
 
   const grid = buildGrid(features)
