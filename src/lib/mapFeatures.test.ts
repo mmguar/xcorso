@@ -1,61 +1,119 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, beforeAll } from 'vitest'
 import { readFileSync } from 'fs'
-import { buildFeatureIndex } from './mapFeatures'
+import JSZip from 'jszip'
+import { buildFeatureIndex, clearMatch } from './mapFeatures'
+import type { FeatureIndex, Suggestion } from './mapFeatures'
 import { lookupIsom } from './isomToIof'
 import { getSymbol } from './iofSymbols'
+import type { Project } from '../types'
 
-const TEST_MAP = readFileSync('tests/diablo_valley_college_2025.ocd')
+describe('lookupIsom', () => {
+  it('every mapped code is a column D symbol', () => {
+    for (let sym = 100000; sym < 800000; sym += 100) {
+      for (const kind of ['point', 'line', 'area'] as const) {
+        const code = lookupIsom(sym, kind)?.code
+        if (code) expect(getSymbol(code)?.column, `${sym} → ${code}`).toBe('D')
+      }
+    }
+  })
 
-describe('isomToIof', () => {
-  it('every mapped code resolves in iofSymbols', () => {
-    const seen = new Set<string>()
-    for (let sym = 100; sym < 700; sym++) {
-      const m = lookupIsom(sym * 1000)
-      if (m) seen.add(m.code)
-    }
-    for (const code of seen) {
-      expect(getSymbol(code), `IOF code ${code} not found in iofSymbols`).toBeDefined()
-    }
+  it.each([
+    [204000, 'point', 'Boulder'],
+    [417000, 'point', 'Standard Tree'],
+    [516001, 'line', 'Fence'],
+    [515000, 'line', 'Stone wall'],
+    [521001, 'area', 'Building'],
+    [532000, 'line', 'Stairway'],
+    [512200, 'line', 'Tunnel'],
+    [203001, 'point', 'Cave'],
+    [410002, 'line', 'Linear thicket'],
+    [403000, 'area', 'Open land'],
+  ] as const)('%i (%s) is %s', (sym, kind, name) => {
+    expect(getSymbol(lookupIsom(sym, kind)!.code)?.name).toBe(name)
+  })
+
+  it.each([
+    [601001, 'line'],  // magnetic north
+    [101000, 'line'],  // contour
+    [501100, 'line'],  // step or edge of paved area
+    [210001, 'point'], // single dot of stony ground
+  ] as const)('%i is not a control feature', (sym, kind) => {
+    expect(lookupIsom(sym, kind)).toBeUndefined()
   })
 })
 
-describe('buildFeatureIndex', () => {
-  it('extracts features from the test map', async () => {
-    const index = await buildFeatureIndex(TEST_MAP.buffer.slice(TEST_MAP.byteOffset, TEST_MAP.byteOffset + TEST_MAP.byteLength))
-    expect(index.features.length).toBeGreaterThan(100)
+describe('clearMatch', () => {
+  const s = (code: string, distanceMm: number, kind: Suggestion['kind'] = 'line', background = false): Suggestion =>
+    ({ code, distanceMm, kind, background, isom: 0 })
 
-    const boulders = index.features.filter(f => f.isom === 204)
-    expect(boulders.length).toBe(9)
-    expect(boulders[0].kind).toBe('point')
+  it('needs the control to be on the feature', () => {
+    expect(clearMatch([])).toBeUndefined()
+    expect(clearMatch([s('2.4', 0.1, 'point')])?.code).toBe('2.4')
+    expect(clearMatch([s('2.4', 0.6, 'point')])).toBeUndefined()
+  })
+  it('does not choose between two features', () => {
+    expect(clearMatch([s('5.8', 0.1), s('5.9', 0.2)])).toBeUndefined()
+    expect(clearMatch([s('5.8', 0.1), s('5.9', 1.2)])?.code).toBe('5.8')
+  })
+  it('prefers a point feature over lines passing by', () => {
+    expect(clearMatch([s('5.9', 0.05), s('4.9', 0.1, 'point')])?.code).toBe('4.9')
+  })
+  it('ignores ground cover', () => {
+    expect(clearMatch([s('4.1', 0, 'area', true)])).toBeUndefined()
+    expect(clearMatch([s('2.4', 0.1, 'point'), s('4.1', 0, 'area', true)])?.code).toBe('2.4')
+  })
+})
+
+// A real event, with descriptions chosen by its planner.
+describe('against a planned event', () => {
+  let project: Project
+  let index: FeatureIndex
+
+  beforeAll(async () => {
+    const zip = await JSZip.loadAsync(readFileSync('tests/DVC_-_Summer_Series_2_changes.oco'))
+    project = JSON.parse(await zip.file('project.json')!.async('string'))
+    index = await buildFeatureIndex(await zip.file(/\.ocd$/)[0].async('arraybuffer'))
   })
 
-  it('converts coordinates: y is negated from raw geojson', async () => {
-    const index = await buildFeatureIndex(TEST_MAP.buffer.slice(TEST_MAP.byteOffset, TEST_MAP.byteOffset + TEST_MAP.byteLength))
-
-    // First tree (sym 418000) has raw coords (498, -3551) → MapPoint (498, 3551)
-    const trees = index.features.filter(f => f.isom === 418 && f.kind === 'point')
-    expect(trees.length).toBeGreaterThan(0)
-    const firstTree = trees.find(t => Math.abs(t.coords[0].x - 498) < 1)
-    expect(firstTree).toBeDefined()
-    expect(firstTree!.coords[0].y).toBeCloseTo(3551, 0)
+  it('finds the tree at (nearly) every control described as a tree', () => {
+    const trees = project.controls.filter(c => c.description?.feature === '4.9')
+    const found = trees.filter(c => index.suggest(c.position).some(s => s.code === '4.9' && s.distanceMm < 0.3))
+    expect(trees.length).toBeGreaterThan(10)
+    // Control 55 has no tree on this version of the map.
+    expect(trees.length - found.length).toBeLessThanOrEqual(1)
   })
 
-  it('suggests a boulder when queried at a boulder position', async () => {
-    const index = await buildFeatureIndex(TEST_MAP.buffer.slice(TEST_MAP.byteOffset, TEST_MAP.byteOffset + TEST_MAP.byteLength))
-
-    const boulder = index.features.find(f => f.isom === 204)!
-    const pos = boulder.coords[0]
-    const suggestions = index.suggest(pos, 15000)
-    expect(suggestions.length).toBeGreaterThan(0)
-    expect(suggestions[0].code).toBe('2.4')
-    expect(suggestions[0].distanceMm).toBeCloseTo(0, 1)
+  it('fills in what the planner chose, or nothing', () => {
+    let right = 0, wrong = 0
+    for (const c of project.controls) {
+      if (!c.description?.feature) continue
+      const match = clearMatch(index.suggest(c.position))
+      if (match) { if (match.code === c.description.feature) right++; else wrong++ }
+    }
+    expect(right).toBeGreaterThanOrEqual(16)
+    expect(wrong).toBeLessThanOrEqual(2)
   })
 
-  it('returns no suggestions far from any feature', async () => {
-    const index = await buildFeatureIndex(TEST_MAP.buffer.slice(TEST_MAP.byteOffset, TEST_MAP.byteLength))
+  it('treats a hole in an area as outside it', () => {
+    const inRing = (p: { x: number; y: number }, r: { x: number; y: number }[]) =>
+      r.reduce((odd, a, i) => {
+        const b = r[(i + r.length - 1) % r.length]
+        return (a.y > p.y) !== (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) ? !odd : odd
+      }, false)
+    let checked = 0
+    for (const f of index.features.filter(f => f.kind === 'area' && f.rings.length > 1)) {
+      const hole = f.rings[1]
+      const mid = { x: hole.reduce((t, p) => t + p.x, 0) / hole.length, y: hole.reduce((t, p) => t + p.y, 0) / hole.length }
+      const others = index.features.filter(o => o !== f && o.mapping.code === f.mapping.code && o.kind === 'area')
+      if (!inRing(mid, hole) || others.some(o => inRing(mid, o.rings[0]))) continue
+      const s = index.suggest(mid).find(s => s.code === f.mapping.code)
+      if (s) expect(s.distanceMm).toBeGreaterThan(0)
+      checked++
+    }
+    expect(checked).toBeGreaterThan(0)
+  })
 
-    // Way outside the map bounds
-    const suggestions = index.suggest({ x: 999999, y: 999999 }, 15000)
-    expect(suggestions).toHaveLength(0)
+  it('suggests nothing far from the map', () => {
+    expect(index.suggest({ x: 999999, y: 999999 })).toEqual([])
   })
 })

@@ -80,8 +80,6 @@ export interface AppState {
   localSaveFailed: boolean
   /** Another tab holds this project's web lock — edits may overwrite each other. */
   tabConflict: boolean
-  /** Lazily-built spatial index of OCAD map features (OCAD maps only). */
-  featureIndex: FeatureIndex | null
 }
 
 export interface AppActions {
@@ -109,7 +107,7 @@ export interface AppActions {
   updateControlPoints: (id: string, points: number | undefined) => void
   updateControlDescription: (id: string, field: string, value: string | undefined) => void
   autoFillDescription: (controlId: string) => Promise<void>
-  bulkAutoFillDescriptions: () => Promise<{ filled: number; ambiguous: number; empty: number }>
+  bulkAutoFillDescriptions: () => Promise<{ filled: number; unclear: number; empty: number } | null>
   updateSkipCodes: (codes: number[]) => void
   reassignControlIds: () => void
 

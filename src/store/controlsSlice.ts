@@ -1,16 +1,13 @@
 import { parseControlId } from '../lib/courseUtils'
 import type { Control, ControlType, MapPoint } from '../types'
 import type { SetState, GetState, StoreHelpers } from './types'
-import type { Suggestion } from '../lib/mapFeatures'
+import { clearMatch } from '../lib/mapFeatures'
 import { defaultControlLabel, syncLoopVariations } from '../lib/courseUtils'
 
-// A close point/line feature is the control feature even when the control is
-// also inside an area (every control is inside *some* area). Only flag
-// ambiguity when two non-contained features genuinely compete.
-function shouldAutoFill(top: Suggestion, runner: Suggestion | undefined): boolean {
-  if (!runner) return true
-  if (!top.contained && runner.contained) return true
-  return top.distanceMm < runner.distanceMm * 0.5
+function setFeature(c: Control, feature: string | undefined): Control {
+  const description = { ...c.description, feature }
+  const empty = Object.values(description).every(v => v === undefined)
+  return { ...c, description: empty ? undefined : description, autoFeature: feature ? true : undefined }
 }
 
 function nextControlCode(controls: Control[], skipCodes?: number[]): number {
@@ -156,64 +153,58 @@ export function createControlsSlice(_set: SetState, get: GetState, h: StoreHelpe
         if (!c) return false
         if (!c.description) c.description = {}
         ;(c.description as Record<string, string | undefined>)[field] = value
+        if (field === 'feature') c.autoFeature = false
         if (Object.values(c.description).every(v => v === undefined)) {
           c.description = undefined
         }
       }, `Edit description ${ctrlName(id)}`)
     },
 
+    // Called after a control is placed or moved. Only fills in a clear match,
+    // and never touches a feature the user chose or cleared. No undo entry of
+    // its own: it belongs to the placement or move that triggered it.
     autoFillDescription: async (controlId: string) => {
-      const state = get()
-      if (!state.project || state.project.map.type !== 'ocad') return
-      const control = state.project.controls.find(c => c.id === controlId)
-      if (!control || control.description?.feature) return
+      const find = () => get().project?.controls.find(c => c.id === controlId)
+      const mayFill = (c: Control) => c.type !== 'finish' && (c.autoFeature ?? !c.description?.feature)
+      const control = find()
+      if (!control || !mayFill(control)) return
+      const { x, y } = control.position
       const index = await get().ensureFeatureIndex()
       if (!index) return
-      const suggestions = index.suggest(control.position, state.project.map.scale)
-      if (suggestions.length === 0) return
-      const top = suggestions[0]
-      if (top.distanceMm > 1) return
-      if (!shouldAutoFill(top, suggestions[1])) return
-      h.mutateProject(p => {
-        const c = p.controls.find(c => c.id === controlId)
-        if (!c) return false
-        if (c.description?.feature) return false
-        if (!c.description) c.description = {}
-        c.description.feature = top.code
-      }, `Auto-fill description ${ctrlName(controlId)}`)
+      // The first call waits for the map to be read; the control may have been
+      // edited, moved, undone or closed by now.
+      const current = find()
+      if (!current || !mayFill(current) || current.position.x !== x || current.position.y !== y) return
+      const feature = clearMatch(index.suggest(current.position))?.code
+      if (feature === current.description?.feature) return
+      h.mutateProjectSilent(p => {
+        p.controls = p.controls.map(c => (c.id === controlId ? setFeature(c, feature) : c))
+      })
     },
 
-    bulkAutoFillDescriptions: async (): Promise<{ filled: number; ambiguous: number; empty: number }> => {
-      const state = get()
-      if (!state.project || state.project.map.type !== 'ocad') return { filled: 0, ambiguous: 0, empty: 0 }
+    // Fills every control without a feature that has a clear match. An explicit
+    // request, so it includes features the user cleared earlier.
+    bulkAutoFillDescriptions: async () => {
       const index = await get().ensureFeatureIndex()
-      if (!index) return { filled: 0, ambiguous: 0, empty: 0 }
-      let filled = 0, ambiguous = 0, empty = 0
-      const fills: { id: string; code: string }[] = []
-      for (const control of state.project.controls) {
-        if (control.description?.feature) continue
-        const suggestions = index.suggest(control.position, state.project.map.scale)
-        if (suggestions.length === 0) { empty++; continue }
-        const top = suggestions[0]
-        if (top.distanceMm > 1 || !shouldAutoFill(top, suggestions[1])) {
-          ambiguous++; continue
-        }
-        fills.push({ id: control.id, code: top.code })
+      const { project } = get()
+      if (!index || !project) return null
+      const result = { filled: 0, unclear: 0, empty: 0 }
+      const fills = new Map<string, string>()
+      for (const c of project.controls) {
+        if (c.type === 'finish' || c.description?.feature) continue
+        const suggestions = index.suggest(c.position)
+        const match = clearMatch(suggestions)
+        if (match) fills.set(c.id, match.code)
+        else if (suggestions.length > 0) result.unclear++
+        else result.empty++
       }
-      if (fills.length > 0) {
-        h.mutateProject(p => {
-          for (const { id, code } of fills) {
-            const c = p.controls.find(c => c.id === id)
-            if (!c) continue
-            if (!c.description) c.description = {}
-            if (!c.description.feature) {
-              c.description.feature = code
-              filled++
-            }
-          }
-        }, `Auto-fill ${fills.length} descriptions`)
+      if (fills.size > 0) {
+        const ok = h.mutateProject(p => {
+          p.controls = p.controls.map(c => (fills.has(c.id) ? setFeature(c, fills.get(c.id)) : c))
+        }, `Auto-fill ${fills.size} descriptions`)
+        if (ok) result.filled = fills.size
       }
-      return { filled, ambiguous, empty }
+      return result
     },
 
     updateSkipCodes: (codes: number[]) => {

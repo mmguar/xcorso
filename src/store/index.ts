@@ -4,6 +4,8 @@ import type { EditorState, Store, StoreHelpers, UndoEntry } from './types'
 import { defaultEditor } from './types'
 import { debouncedSave, loadProject as loadPersistedProject, setActiveId, flushSave, getSyncMeta, setSyncMeta, clearSyncMeta } from '../lib/persistence'
 import * as persistence from '../lib/persistence'
+import { buildFeatureIndex } from '../lib/mapFeatures'
+import type { FeatureIndex } from '../lib/mapFeatures'
 import { uploadProject, downloadProject, createCloudProject, hashMap, hashProject, makeSyncMeta, fetchHistory, restoreVersion as restoreCloudVersion, fetchCloudProjects, fetchSharedProjects } from '../lib/sync'
 import type { SyncMeta } from '../lib/sync'
 import { normalizeProject } from '../lib/projectFile'
@@ -184,6 +186,9 @@ export const useStore = create<Store>((set, get) => {
     })
   }
 
+  // Built on first use, once per map file.
+  const featureIndexes = new WeakMap<ArrayBuffer, Promise<FeatureIndex | null>>()
+
   // Cloud projects created but not uploaded to yet, by local project id. Reused
   // on retry so a failing first upload doesn't leave an empty one each time.
   const pendingCloudIds = new Map<string, string>()
@@ -234,7 +239,6 @@ export const useStore = create<Store>((set, get) => {
     projectRole: 'owner' as const,
     localSaveFailed: false,
     tabConflict: false,
-    featureIndex: null,
 
     // ── Project lifecycle ─────────────────────────────────────────────────
 
@@ -257,7 +261,7 @@ export const useStore = create<Store>((set, get) => {
         overprintMode: 'simulated',
       }
       const rev = get().projectRevision + 1
-      set({ projectId: id, project, mapFileData: mapData, loadedMap: null, featureIndex: null, undoStack: [], redoStack: [], editor: defaultEditor, syncStatus: 'idle', syncConflict: null, projectRole: 'owner', projectRevision: rev, loadedRevision: rev })
+      set({ projectId: id, project, mapFileData: mapData, loadedMap: null, undoStack: [], redoStack: [], editor: defaultEditor, syncStatus: 'idle', syncConflict: null, projectRole: 'owner', projectRevision: rev, loadedRevision: rev })
       // An auto-sync armed for the previous project must not fire on this one
       // — it could even first-sync-create a cloud copy uninvited.
       if (syncTimer) { clearTimeout(syncTimer); syncTimer = null }
@@ -281,7 +285,7 @@ export const useStore = create<Store>((set, get) => {
       // would overwrite it in IDB, and in the cloud on the next sync.
       const projectId = id ?? crypto.randomUUID()
       const rev = get().projectRevision + 1
-      set({ projectId, project, mapFileData: mapData, loadedMap: null, featureIndex: null, undoStack: [], redoStack: [], editor: defaultEditor, syncStatus: 'idle', syncConflict: null, projectRole: role ?? 'owner', projectRevision: rev, loadedRevision: rev })
+      set({ projectId, project, mapFileData: mapData, loadedMap: null, undoStack: [], redoStack: [], editor: defaultEditor, syncStatus: 'idle', syncConflict: null, projectRole: role ?? 'owner', projectRevision: rev, loadedRevision: rev })
       // An auto-sync armed for the previous project must not fire on this one
       // — it could even first-sync-create a cloud copy uninvited.
       if (syncTimer) { clearTimeout(syncTimer); syncTimer = null }
@@ -334,7 +338,7 @@ export const useStore = create<Store>((set, get) => {
       // sets it again if the file has one.
       patchMapEverywhere(
         { filename, type, georef: undefined },
-        { mapFileData: mapData, loadedMap: null, featureIndex: null },
+        { mapFileData: mapData, loadedMap: null },
       )
     },
 
@@ -354,13 +358,17 @@ export const useStore = create<Store>((set, get) => {
     setLoadedMap: (map) => set({ loadedMap: map }),
 
     ensureFeatureIndex: async () => {
-      const state = get()
-      if (state.featureIndex) return state.featureIndex
-      if (!state.mapFileData || state.project?.map.type !== 'ocad') return null
-      const { buildFeatureIndex } = await import('../lib/mapFeatures')
-      const index = await buildFeatureIndex(state.mapFileData)
-      set({ featureIndex: index })
-      return index
+      const { mapFileData, project } = get()
+      if (!mapFileData || project?.map.type !== 'ocad') return null
+      let pending = featureIndexes.get(mapFileData)
+      if (!pending) {
+        pending = buildFeatureIndex(mapFileData)
+          .catch(e => { console.warn('Could not index map features:', e); return null })
+        featureIndexes.set(mapFileData, pending)
+      }
+      const index = await pending
+      // Another map may have been opened in the meantime.
+      return get().mapFileData === mapFileData ? index : null
     },
 
     // ── Editor UI ─────────────────────────────────────────────────────────
