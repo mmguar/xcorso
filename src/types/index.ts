@@ -78,6 +78,13 @@ export interface Control {
   points?: number            // point value for Score-O
   position: MapPoint
   description?: ControlDescription
+  /**
+   * Who decided description.feature: true = filled in from the map, so it may
+   * change when the control moves; false = the user set or cleared it, so it is
+   * left alone. Absent on controls from before this existed (treat a present
+   * feature as the user's).
+   */
+  autoFeature?: boolean
   gaps?: CircleGap[]         // angular gaps in the control circle/triangle/finish
   labelOffset?: MapPoint     // offset from control center to label anchor (all-controls layout), in map units
 }

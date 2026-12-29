@@ -1,88 +1,66 @@
 /**
- * Spatial index of OCAD map features for auto control descriptions.
+ * Spatial index of OCAD map features for control descriptions.
  *
- * Parses the .ocd file into geojson (with applyCrs: false → raw OCAD units),
- * keeps only features whose ISOM symbol is in the mapping table, and indexes
- * them in a uniform grid for fast radius queries. Coordinates are converted
- * to MapPoint space (y-negated from raw geojson).
+ * Parses the .ocd file, keeps the features whose symbol has an IOF description
+ * code, and indexes them in a uniform grid. Coordinates are in MapPoint space,
+ * i.e. the same as control positions.
  */
 
 import type { MapPoint } from '../types'
-import { lookupIsom, isControlFeatureSym } from './isomToIof'
+import { lookupIsom } from './isomToIof'
 import type { IsomMapping } from './isomToIof'
 import { distance } from './geometry'
-import { getSymbol } from './iofSymbols'
-
-// ── Types ──────────────────────────────────────────────────────────────────
 
 export interface IndexedFeature {
   isom: number
   mapping: IsomMapping
   kind: 'point' | 'line' | 'area'
-  /** For point: the position. For line: vertex array. For area: ring array. */
-  coords: MapPoint[]
+  /** Point: one ring of one point. Line: one ring. Area: outline, then holes. */
+  rings: MapPoint[][]
 }
 
 export interface Suggestion {
   code: string
-  name: string
   distanceMm: number
   isom: number
-  contained: boolean
+  kind: 'point' | 'line' | 'area'
+  background: boolean
 }
 
 export interface FeatureIndex {
   features: IndexedFeature[]
-  query: (pos: MapPoint, radiusUnits: number) => IndexedFeature[]
-  suggest: (pos: MapPoint, mapScale: number) => Suggestion[]
+  /** Features within 2 mm on paper, best first, one per description code. */
+  suggest: (pos: MapPoint) => Suggestion[]
 }
 
-// ── Grid spatial index ─────────────────────────────────────────────────────
+const CELL_SIZE = 200 // 2 mm on paper; OCAD units are 1/100 mm
+const RADIUS = 200
 
-const CELL_SIZE = 200 // ~2 mm paper in OCAD units
+const cell = (v: number) => Math.floor(v / CELL_SIZE)
+const cellKey = (cx: number, cy: number) => `${cx},${cy}`
 
-function cellKey(cx: number, cy: number): number {
-  // Pack two 16-bit signed ints into one 32-bit int
-  return ((cx & 0xFFFF) << 16) | (cy & 0xFFFF)
-}
-
-function buildGrid(features: IndexedFeature[]): Map<number, number[]> {
-  const grid = new Map<number, number[]>()
-  function insert(cx: number, cy: number, idx: number) {
-    const k = cellKey(cx, cy)
-    const arr = grid.get(k)
-    if (arr) arr.push(idx)
-    else grid.set(k, [idx])
-  }
-
-  for (let i = 0; i < features.length; i++) {
-    const f = features[i]
-    if (f.kind === 'point') {
-      const cx = Math.floor(f.coords[0].x / CELL_SIZE)
-      const cy = Math.floor(f.coords[0].y / CELL_SIZE)
-      insert(cx, cy, i)
-    } else {
-      // Insert into every cell the bbox touches
-      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
-      for (const p of f.coords) {
-        if (p.x < minX) minX = p.x
-        if (p.y < minY) minY = p.y
-        if (p.x > maxX) maxX = p.x
-        if (p.y > maxY) maxY = p.y
+function buildGrid(features: IndexedFeature[]): Map<string, IndexedFeature[]> {
+  const grid = new Map<string, IndexedFeature[]>()
+  for (const f of features) {
+    // Every cell the outline's bounding box touches (holes are inside it).
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+    for (const p of f.rings[0]) {
+      minX = Math.min(minX, p.x)
+      minY = Math.min(minY, p.y)
+      maxX = Math.max(maxX, p.x)
+      maxY = Math.max(maxY, p.y)
+    }
+    for (let cx = cell(minX); cx <= cell(maxX); cx++) {
+      for (let cy = cell(minY); cy <= cell(maxY); cy++) {
+        const k = cellKey(cx, cy)
+        const bucket = grid.get(k)
+        if (bucket) bucket.push(f)
+        else grid.set(k, [f])
       }
-      const cx0 = Math.floor(minX / CELL_SIZE)
-      const cy0 = Math.floor(minY / CELL_SIZE)
-      const cx1 = Math.floor(maxX / CELL_SIZE)
-      const cy1 = Math.floor(maxY / CELL_SIZE)
-      for (let cx = cx0; cx <= cx1; cx++)
-        for (let cy = cy0; cy <= cy1; cy++)
-          insert(cx, cy, i)
     }
   }
   return grid
 }
-
-// ── Geometry helpers ───────────────────────────────────────────────────────
 
 function pointToSegmentDist(p: MapPoint, a: MapPoint, b: MapPoint): number {
   const dx = b.x - a.x, dy = b.y - a.y
@@ -92,173 +70,104 @@ function pointToSegmentDist(p: MapPoint, a: MapPoint, b: MapPoint): number {
   return distance(p, { x: a.x + t * dx, y: a.y + t * dy })
 }
 
-function pointToPolylineDist(p: MapPoint, pts: MapPoint[]): number {
-  let min = Infinity
-  for (let i = 0; i < pts.length - 1; i++) {
-    const d = pointToSegmentDist(p, pts[i], pts[i + 1])
-    if (d < min) min = d
-  }
-  return min
-}
-
-function pointInPolygon(p: MapPoint, ring: MapPoint[]): boolean {
+/** Even-odd over all rings, so a point in a hole is outside. */
+function insideArea(p: MapPoint, rings: MapPoint[][]): boolean {
   let inside = false
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const yi = ring[i].y, yj = ring[j].y
-    if ((yi > p.y) !== (yj > p.y)) {
-      const xIntersect = ring[i].x + (p.y - yi) / (yj - yi) * (ring[j].x - ring[i].x)
-      if (p.x < xIntersect) inside = !inside
+  for (const ring of rings) {
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const a = ring[i], b = ring[j]
+      if ((a.y > p.y) !== (b.y > p.y)
+          && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x)) inside = !inside
     }
   }
   return inside
 }
 
-function featureDistance(p: MapPoint, f: IndexedFeature): { dist: number; contained: boolean } {
-  switch (f.kind) {
-    case 'point':
-      return { dist: distance(p, f.coords[0]), contained: false }
-    case 'line':
-      return { dist: pointToPolylineDist(p, f.coords), contained: false }
-    case 'area': {
-      const inside = pointInPolygon(p, f.coords)
-      return { dist: inside ? 0 : pointToPolylineDist(p, f.coords), contained: inside }
+function featureDistance(p: MapPoint, f: IndexedFeature): number {
+  if (f.kind === 'point') return distance(p, f.rings[0][0])
+  if (f.kind === 'area' && insideArea(p, f.rings)) return 0
+  let min = Infinity
+  for (const ring of f.rings) {
+    for (let i = 0; i < ring.length - 1; i++) {
+      min = Math.min(min, pointToSegmentDist(p, ring[i], ring[i + 1]))
     }
   }
+  return min
 }
-
-// ── Coordinate conversion ──────────────────────────────────────────────────
-
-// ocad2geojson with applyCrs:false emits raw OCAD coordinates.
-// ocad-to-svg.js does y → -y in path data, so MapPoint.y = -rawY.
-function rawToMapPoint(raw: number[]): MapPoint {
-  return { x: raw[0], y: -raw[1] }
-}
-
-// ── Index builder ──────────────────────────────────────────────────────────
 
 export async function buildFeatureIndex(mapFileData: ArrayBuffer): Promise<FeatureIndex> {
   const { readOcad, ocadToGeoJson } = await import('ocad2geojson')
-  const { Buffer: PolyBuffer } = await import('buffer')
-
-  // readOcad uses Buffer.isBuffer() — in the browser the polyfill Buffer is
-  // global (set up by main.tsx), in Node/vitest we need a native Buffer.
-  // Wrap with whichever Buffer the environment's isBuffer() recognizes.
-  const buf = typeof globalThis.process !== 'undefined'
-    ? globalThis.Buffer.from(mapFileData)   // Node native
-    : PolyBuffer.from(mapFileData)          // browser polyfill
+  // The global Buffer (polyfilled in main.tsx) is the one readOcad checks for.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const ocadFile = await readOcad(buf as any)
-  const gj = ocadToGeoJson(ocadFile, {
-    applyCrs: false,
-    generateSymbolElements: false,
-    exportHidden: false,
-  })
+  const ocadFile = await readOcad(globalThis.Buffer.from(mapFileData) as any) as any
+
+  // Maps drawn with the older ISOM 2000 / ISSOM 2007 sets use the same numbers
+  // for other things (526 is a building there, a cairn now). No suggestions
+  // are better than wrong ones.
+  const AREA_SYMBOL = 3
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const oldSymbolSet = ocadFile.symbols.some((s: any) => s && Math.floor(s.symNum / 1000) === 526 && s.type === AREA_SYMBOL)
 
   const features: IndexedFeature[] = []
+  if (!oldSymbolSet) {
+    // The map is drawn as y → -y inside translate(0, minY + maxY) (see
+    // ocad-to-svg.js), and control positions are in that space.
+    const [, minY, , maxY] = ocadFile.getBounds() as number[]
+    const toMapPoint = (c: number[]): MapPoint => ({ x: c[0], y: minY + maxY - c[1] })
 
-  for (const f of gj.features) {
-    const sym: number = f.properties.sym
-    if (!isControlFeatureSym(sym)) continue
-    const mapping = lookupIsom(sym)!
-    const geom = f.geometry
+    const add = (sym: number, kind: IndexedFeature['kind'], rings: number[][][]) => {
+      const mapping = lookupIsom(sym, kind)
+      if (!mapping || !rings[0]?.length) return
+      features.push({ isom: Math.floor(sym / 1000), mapping, kind, rings: rings.map(r => r.map(toMapPoint)) })
+    }
 
-    if (geom.type === 'Point') {
-      features.push({ isom: Math.floor(sym / 1000), mapping, kind: 'point', coords: [rawToMapPoint(geom.coordinates)] })
-    } else if (geom.type === 'LineString') {
-      features.push({ isom: Math.floor(sym / 1000), mapping, kind: 'line', coords: geom.coordinates.map(rawToMapPoint) })
-    } else if (geom.type === 'Polygon' && geom.coordinates.length > 0) {
-      features.push({ isom: Math.floor(sym / 1000), mapping, kind: 'area', coords: geom.coordinates[0].map(rawToMapPoint) })
-    } else if (geom.type === 'MultiLineString') {
-      for (const line of geom.coordinates)
-        features.push({ isom: Math.floor(sym / 1000), mapping, kind: 'line', coords: line.map(rawToMapPoint) })
-    } else if (geom.type === 'MultiPolygon') {
-      for (const poly of geom.coordinates)
-        if (poly.length > 0) features.push({ isom: Math.floor(sym / 1000), mapping, kind: 'area', coords: poly[0].map(rawToMapPoint) })
+    const gj = ocadToGeoJson(ocadFile, { applyCrs: false, generateSymbolElements: false, exportHidden: false })
+    for (const { properties: { sym }, geometry: g } of gj.features) {
+      if (g.type === 'Point') add(sym, 'point', [[g.coordinates]])
+      else if (g.type === 'LineString') add(sym, 'line', [g.coordinates])
+      else if (g.type === 'MultiLineString') for (const line of g.coordinates) add(sym, 'line', [line])
+      else if (g.type === 'Polygon') add(sym, 'area', g.coordinates)
+      else if (g.type === 'MultiPolygon') for (const poly of g.coordinates) add(sym, 'area', poly)
     }
   }
 
   const grid = buildGrid(features)
 
-  function query(pos: MapPoint, radiusUnits: number): IndexedFeature[] {
-    const cx0 = Math.floor((pos.x - radiusUnits) / CELL_SIZE)
-    const cy0 = Math.floor((pos.y - radiusUnits) / CELL_SIZE)
-    const cx1 = Math.floor((pos.x + radiusUnits) / CELL_SIZE)
-    const cy1 = Math.floor((pos.y + radiusUnits) / CELL_SIZE)
-
-    const seen = new Set<number>()
-    const result: IndexedFeature[] = []
-    for (let cx = cx0; cx <= cx1; cx++) {
-      for (let cy = cy0; cy <= cy1; cy++) {
-        const bucket = grid.get(cellKey(cx, cy))
-        if (!bucket) continue
-        for (const idx of bucket) {
-          if (seen.has(idx)) continue
-          seen.add(idx)
-          const { dist } = featureDistance(pos, features[idx])
-          if (dist <= radiusUnits) result.push(features[idx])
-        }
-      }
-    }
-    return result
-  }
-
-  function getSymbolName(code: string): string {
-    return getSymbol(code)?.name ?? code
-  }
-
-  function suggest(pos: MapPoint, _mapScale: number): Suggestion[] {
-    // 2 mm on paper = 200 OCAD units (1 unit = 0.01 mm)
-    const radiusUnits = 200
-    const cx0 = Math.floor((pos.x - radiusUnits) / CELL_SIZE)
-    const cy0 = Math.floor((pos.y - radiusUnits) / CELL_SIZE)
-    const cx1 = Math.floor((pos.x + radiusUnits) / CELL_SIZE)
-    const cy1 = Math.floor((pos.y + radiusUnits) / CELL_SIZE)
-
-    const candidates: { code: string; dist: number; contained: boolean; isom: number }[] = []
-    const seen = new Set<number>()
-
-    for (let cx = cx0; cx <= cx1; cx++) {
-      for (let cy = cy0; cy <= cy1; cy++) {
-        const bucket = grid.get(cellKey(cx, cy))
-        if (!bucket) continue
-        for (const idx of bucket) {
-          if (seen.has(idx)) continue
-          seen.add(idx)
-          const f = features[idx]
-          const { dist, contained } = featureDistance(pos, f)
-          if (dist <= radiusUnits) {
-            candidates.push({ code: f.mapping.code, dist, contained, isom: f.isom })
-          }
-        }
+  function suggest(pos: MapPoint): Suggestion[] {
+    const nearby = new Set<IndexedFeature>()
+    for (let cx = cell(pos.x - RADIUS); cx <= cell(pos.x + RADIUS); cx++) {
+      for (let cy = cell(pos.y - RADIUS); cy <= cell(pos.y + RADIUS); cy++) {
+        for (const f of grid.get(cellKey(cx, cy)) ?? []) nearby.add(f)
       }
     }
 
-    // Rank: point features at distance ~0 first (the control is ON the feature),
-    // then other close features by distance. Contained-in-area is a weak signal
-    // (every control is inside some area); it beats proximity only when there's
-    // no closer point/line feature.
-    const POINT_THRESHOLD = 50 // 0.5 mm — close enough to count as "on it"
-    candidates.sort((a, b) => {
-      const aOnPoint = !a.contained && a.dist <= POINT_THRESHOLD
-      const bOnPoint = !b.contained && b.dist <= POINT_THRESHOLD
-      if (aOnPoint !== bOnPoint) return aOnPoint ? -1 : 1
-      return a.dist - b.dist
-    })
-
-    // Deduplicate by code — keep the closest instance of each
-    const byCode = new Map<string, typeof candidates[0]>()
-    for (const c of candidates) {
-      if (!byCode.has(c.code)) byCode.set(c.code, c)
+    const found: Suggestion[] = []
+    for (const f of nearby) {
+      const dist = featureDistance(pos, f)
+      if (dist > RADIUS) continue
+      found.push({ code: f.mapping.code, distanceMm: dist / 100, isom: f.isom, kind: f.kind, background: !!f.mapping.background })
     }
+    found.sort((a, b) => Number(a.background) - Number(b.background) || a.distanceMm - b.distanceMm)
 
-    return [...byCode.values()].map(c => ({
-      code: c.code,
-      name: getSymbolName(c.code),
-      distanceMm: c.dist / 100, // OCAD units → mm on paper
-      isom: c.isom,
-      contained: c.contained,
-    }))
+    const seen = new Set<string>()
+    return found.filter(s => !seen.has(s.code) && seen.add(s.code))
   }
 
-  return { features, query, suggest }
+  return { features, suggest }
+}
+
+/**
+ * The suggestion that is safe to fill in unasked, if any: the control is on a
+ * feature, and nothing else nearby could be meant instead.
+ */
+export function clearMatch(suggestions: Suggestion[]): Suggestion | undefined {
+  const real = suggestions.filter(s => !s.background)
+  // A control placed on a tree or boulder is about that, whatever line or
+  // building edge passes close by.
+  const points = real.filter(s => s.kind === 'point')
+  const isClear = (list: Suggestion[], within: number) =>
+    list[0]?.distanceMm <= within && !(list[1]?.distanceMm < list[0].distanceMm + 0.5)
+  if (isClear(points, 0.3)) return points[0]
+  if (isClear(real, 0.25)) return real[0]
+  return undefined
 }

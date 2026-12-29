@@ -1049,16 +1049,17 @@ function TapedRouteRow({ distText, mode, onSetMode, showExtraCol, locked }: {
 function FillFromMapButton() {
   const t = useT()
   const bulkAutoFill = useStore(s => s.bulkAutoFillDescriptions)
-  const [result, setResult] = useState<{ filled: number; ambiguous: number; empty: number } | null>(null)
+  const [result, setResult] = useState<{ filled: number; unclear: number; empty: number } | null>(null)
+  useEffect(() => {
+    if (!result) return
+    const timer = setTimeout(() => setResult(null), 5000)
+    return () => clearTimeout(timer)
+  }, [result])
 
   return (
     <span className="relative">
       <button
-        onClick={async () => {
-          const r = await bulkAutoFill()
-          setResult(r)
-          setTimeout(() => setResult(null), 3000)
-        }}
+        onClick={async () => setResult(await bulkAutoFill())}
         className="text-[10px] text-orange-600 hover:text-orange-800 whitespace-nowrap"
         title={t('controlDesc.fillFromMap')}
       >
@@ -1066,7 +1067,11 @@ function FillFromMapButton() {
       </button>
       {result && (
         <span className="absolute top-full right-0 mt-0.5 bg-white border border-gray-200 rounded shadow-sm px-1.5 py-0.5 text-[9px] text-gray-500 whitespace-nowrap z-20">
-          {result.filled} filled{result.ambiguous > 0 ? `, ${result.ambiguous} ambiguous` : ''}{result.empty > 0 ? `, ${result.empty} no feature` : ''}
+          {[
+            t('controlDesc.fillFilled', { count: result.filled }),
+            result.unclear > 0 && t('controlDesc.fillUnclear', { count: result.unclear }),
+            result.empty > 0 && t('controlDesc.fillEmpty', { count: result.empty }),
+          ].filter(Boolean).join(', ')}
         </span>
       )}
     </span>
@@ -1088,9 +1093,8 @@ function SymbolPicker({
   const [search, setSearch] = useState('')
 
   // Suggestions for column D from the OCAD feature index
-  const [suggestions, setSuggestions] = useState<{ code: string; name: string; distanceMm: number }[]>([])
+  const [suggestions, setSuggestions] = useState<{ code: string; distanceMm: number }[]>([])
   const mapType = useStore(s => s.project?.map.type)
-  const mapScale = useStore(s => s.project?.map.scale ?? 15000)
   const ensureFeatureIndex = useStore(s => s.ensureFeatureIndex)
   useEffect(() => {
     if (column !== 'D' || mapType !== 'ocad' || !controlId) return
@@ -1099,10 +1103,10 @@ function SymbolPicker({
     let cancelled = false
     ensureFeatureIndex().then(index => {
       if (cancelled || !index) return
-      setSuggestions(index.suggest(ctrl.position, mapScale))
+      setSuggestions(index.suggest(ctrl.position))
     })
     return () => { cancelled = true }
-  }, [column, controlId, mapType, mapScale, ensureFeatureIndex])
+  }, [column, controlId, mapType, ensureFeatureIndex])
   const currentIsDimension = column === 'F' && current != null && isDimensionText(current)
   const [dimValue, setDimValue] = useState(currentIsDimension ? current : '')
 

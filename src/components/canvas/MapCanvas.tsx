@@ -414,7 +414,9 @@ const layoutDefaultPrintScale = useStore(s => s.project!.layoutDefaults?.printSc
   const gapRingRef = useRef<SVGGElement>(null)
   const [oobCursorPoint, setOobCursorPoint] = useState<MapPoint | null>(null)
 
-  // ponytail: dismiss split prompt on any interaction outside it or any store change
+  // Dismiss the split prompt on any interaction outside it, or any edit. Edits
+  // are recognised by their undo entry: the description filled in after the drop
+  // has none, and background sync status doesn't matter here.
   useEffect(() => {
     if (!splitPrompt) return
     const dismiss = () => setSplitPrompt(null)
@@ -423,7 +425,10 @@ const layoutDefaultPrintScale = useStore(s => s.project!.layoutDefaults?.printSc
       dismiss()
     }
     document.addEventListener('pointerdown', onDown, true)
-    const unsub = useStore.subscribe(dismiss)
+    const unsub = useStore.subscribe((s, prev) => {
+      if (s.projectId !== prev.projectId || s.editor !== prev.editor
+          || s.undoStack !== prev.undoStack || s.redoStack !== prev.redoStack) dismiss()
+    })
     return () => { document.removeEventListener('pointerdown', onDown, true); unsub() }
   }, [splitPrompt])
 
@@ -2412,7 +2417,13 @@ const layoutDefaultPrintScale = useStore(s => s.project!.layoutDefaults?.printSc
               className="flex-1 px-2 py-1 rounded bg-blue-600 text-white hover:bg-blue-700 text-left"
               onClick={() => {
                 const nc = useStore.getState().splitControl(splitPrompt.controlId, splitPrompt.courseId, splitPrompt.newPos, splitPrompt.origPos)
-                if (nc) useStore.getState().setSelectedControl(nc.id)
+                if (nc) {
+                  const st = useStore.getState()
+                  st.setSelectedControl(nc.id)
+                  // The original is back where it was; the new one is at the drop.
+                  st.autoFillDescription(splitPrompt.controlId)
+                  st.autoFillDescription(nc.id)
+                }
                 setSplitPrompt(null)
               }}
             >
