@@ -19,9 +19,7 @@ export function legKey(fromControlId: string, toControlId: string): string {
  *
  * PDF (points, 1 pt = 1/72 inch): similar to bitmap.
  *
- * For bitmap/PDF without measurement, scale denominator is approximate.
- * We store it as (realWorldMeters * 1000 / pixelDist) so:
- *   → metres = pixels / (scale / 1000)    [inverse]
+ * Bitmap/PDF without a measurement can't be converted (returns 0).
  *
  * For simplicity we unify: metres = units × scaleFactor(map)
  */

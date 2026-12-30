@@ -2,11 +2,12 @@
 // the store statically import page-geometry helpers from this module, so the
 // runtime library is loaded on demand in exportCoursePdf instead.
 import type { jsPDF } from 'jspdf'
-import type { Project, Course, Control, CourseControl, MapPoint, MapConfig, EventSpec, MapBorder, OverprintMode, AppearanceSettings } from '../types'
+import type { Project, Course, Control, MapPoint, MapConfig, EventSpec, MapBorder, OverprintMode, AppearanceSettings } from '../types'
 import type { LoadedMap } from './mapLoader'
 import { applyMapOverprint, pruneSvgToColors } from './overprint'
 import { descriptionSheetSize, drawDescriptionSheet, drawDescriptionSheetOverlay, drawDescriptionSheetOverlayPart } from './pdfDescriptionSheet'
-import { defaultControlLabel, resolveVariation, computeSubmaps, submapLayoutView, controlsById, buildAllControlsCourse, IOF_PURPLE } from './courseUtils'
+import type { DescSheetOpts } from './pdfDescriptionSheet'
+import { defaultControlLabel, resolveVariation, computeSubmaps, submapLayoutView, controlsById, buildAllControlsCourse, IOF_PURPLE, buildPagePlan } from './courseUtils'
 import { computeCourseDistances, resolveCourseLength } from './distance'
 import { resolveSpec, getSymbolDims, dimsFor, symbolScaleFactor as specScaleFactor, controlSymbolRadiusMm, symbolLabelOffset } from './symbolSpec'
 import { distance } from './geometry'
@@ -462,7 +463,9 @@ export function assignControlColors(controls: Control[]): Map<string, number> {
   return result
 }
 
-function pageDimsFor(pageSize: string, orientation: 'portrait' | 'landscape'): { w: number; h: number } {
+/** Page dimensions in mm for a page size key + orientation (single source of
+ * the landscape swap — use this instead of hand-writing the ternary). */
+export function pageDimsFor(pageSize: string, orientation: 'portrait' | 'landscape'): { w: number; h: number } {
   const base = PAGE_SIZES[pageSize] ?? PAGE_SIZES.a4
   return orientation === 'landscape' ? { w: base.h, h: base.w } : { w: base.w, h: base.h }
 }
@@ -524,15 +527,9 @@ export function checkFitForCourseObj(
   const bounds = courseBoundsMm(course, controls, map, printScale, projectSpec)
   // Printable window at the current centering: export places mapCenter at the
   // page center, the border rect (or page margins) crops from there.
-  let fitsAtCenter: boolean | undefined
-  if (mapCenter && bounds) {
-    const c = mapToMm(mapCenter, map, printScale)
-    const winX = c.x - pw / 2 + (border ? border.x : MARGIN)
-    const winY = c.y - ph / 2 + (border ? border.y : MARGIN)
-    fitsAtCenter =
-      bounds.minX >= winX && bounds.maxX <= winX + printableW &&
-      bounds.minY >= winY && bounds.maxY <= winY + printableH
-  }
+  const fitsAtCenter = mapCenter && bounds
+    ? checkFitsAtCenter(bounds, mapCenter, map, printScale, pw, ph, printableW, printableH, border)
+    : undefined
   return {
     courseId: course.id,
     courseName: course.name,
@@ -580,15 +577,9 @@ export function checkFitForAllControls(
   if (!bounds) return null
   const cols = tileCount(bounds.width, printableW)
   const rows = tileCount(bounds.height, printableH)
-  let fitsAtCenter: boolean | undefined
-  if (mapCenter && bounds) {
-    const c = mapToMm(mapCenter, map, printScale)
-    const winX = c.x - pw / 2 + (border ? border.x : MARGIN)
-    const winY = c.y - ph / 2 + (border ? border.y : MARGIN)
-    fitsAtCenter =
-      bounds.minX >= winX && bounds.maxX <= winX + printableW &&
-      bounds.minY >= winY && bounds.maxY <= winY + printableH
-  }
+  const fitsAtCenter = mapCenter && bounds
+    ? checkFitsAtCenter(bounds, mapCenter, map, printScale, pw, ph, printableW, printableH, border)
+    : undefined
   return {
     courseId: ALL_CONTROLS_ID,
     courseName: '',
@@ -600,18 +591,6 @@ export function checkFitForAllControls(
   }
 }
 
-/** Clue-sheet view when the submap restart control row is hidden
- * (project.clueSheetHideSubmapRestart): drop the first control and shift the
- * break indices, which are stored against the full submap control list. */
-export function clueSheetHiddenRestartView(
-  controls: CourseControl[],
-  breaks: number[] | undefined,
-): { controls: CourseControl[]; breaks: number[] | undefined } {
-  return {
-    controls: controls.slice(1),
-    breaks: breaks?.map(b => b - 1).filter(b => b > 0),
-  }
-}
 
 // ── Tiling ─────────────────────────────────────────────────────────────────
 
@@ -626,6 +605,60 @@ export interface CourseTileInfo {
   cols: number
   rows: number
   totalPages: number
+}
+
+// ── Page rendering helpers ─────────────────────────────────────────────────
+
+function checkFitsAtCenter(
+  bounds: Bounds, mapCenter: MapPoint, map: MapConfig, printScale: number,
+  pw: number, ph: number, printableW: number, printableH: number, border?: MapBorder,
+): boolean {
+  const c = mapToMm(mapCenter, map, printScale)
+  const winX = c.x - pw / 2 + (border ? border.x : MARGIN)
+  const winY = c.y - ph / 2 + (border ? border.y : MARGIN)
+  return bounds.minX >= winX && bounds.maxX <= winX + printableW &&
+         bounds.minY >= winY && bounds.maxY <= winY + printableH
+}
+
+function computeViewCenter(
+  layout: { mapCenter: MapPoint } | undefined,
+  bounds: Bounds | null,
+  map: MapConfig,
+  printScale: number,
+  offset: Pos,
+  tile: { col: number; row: number; printableW: number; printableH: number } | null,
+): Pos {
+  if (layout && !tile) {
+    const mc = mapToMm(layout.mapCenter, map, printScale)
+    return { x: mc.x + offset.x, y: mc.y + offset.y }
+  }
+  if (tile && bounds) {
+    return {
+      x: bounds.minX + offset.x + tile.col * (tile.printableW - TILE_OVERLAP) + tile.printableW / 2,
+      y: bounds.minY + offset.y + tile.row * (tile.printableH - TILE_OVERLAP) + tile.printableH / 2,
+    }
+  }
+  if (bounds) return { x: bounds.centerX + offset.x, y: bounds.centerY + offset.y }
+  return { x: 0, y: 0 }
+}
+
+function makeToPage(map: MapConfig, printScale: number, viewCenter: Pos, pageCenter: Pos): (pt: MapPoint) => Pos {
+  return (pt) => {
+    const mm = mapToMm(pt, map, printScale)
+    return { x: pageCenter.x + mm.x - viewCenter.x, y: pageCenter.y + mm.y - viewCenter.y }
+  }
+}
+
+function drawBorderMask(doc: jsPDF, border: MapBorder, pw: number, ph: number) {
+  doc.setFillColor(255, 255, 255)
+  doc.rect(0, 0, pw, border.y, 'F')
+  doc.rect(0, border.y + border.height, pw, ph - border.y - border.height, 'F')
+  doc.rect(0, border.y, border.x, border.height, 'F')
+  doc.rect(border.x + border.width, border.y, pw - border.x - border.width, border.height, 'F')
+  const [r, g, b] = hexToRgb(border.color)
+  doc.setDrawColor(r, g, b)
+  doc.setLineWidth(border.strokeWidth)
+  doc.rect(border.x, border.y, border.width, border.height, 'S')
 }
 
 // ── SVG embedding helpers ──────────────────────────────────────────────────
@@ -673,6 +706,39 @@ async function ensureJpegOrPng(dataUrl: string): Promise<{ url: string; format: 
   const ctx = canvas.getContext('2d')!
   ctx.drawImage(img, 0, 0)
   return { url: canvas.toDataURL('image/png'), format: 'PNG' }
+}
+
+async function drawPageOverlays(
+  doc: jsPDF,
+  project: Project,
+  overlayPositions: Record<string, MapPoint> | undefined,
+  toPage: (pt: MapPoint) => Pos,
+  printScale: number,
+  pw: number, ph: number,
+) {
+  let overlaySvg = ''
+  for (const sb of project.scaleBars) {
+    const overridePos = overlayPositions?.[sb.id]
+    const effectiveSb = overridePos ? { ...sb, position: overridePos } : sb
+    overlaySvg += renderScaleBar({ ...effectiveSb, position: toPage(effectiveSb.position) }, printScale, 1)
+  }
+  for (const tl of project.textLabels) {
+    const overridePos = overlayPositions?.[tl.id]
+    const effectiveTl = overridePos ? { ...tl, position: overridePos } : tl
+    overlaySvg += renderTextLabel({ ...effectiveTl, position: toPage(effectiveTl.position) }, 1)
+  }
+  if (overlaySvg) await embedSvg(doc, overlaySvg, pw, ph)
+  for (const img of project.imageOverlays) {
+    const overridePos = overlayPositions?.[img.id]
+    const effectiveImg = overridePos ? { ...img, position: overridePos } : img
+    const pos = toPage(effectiveImg.position)
+    if (effectiveImg.widthMm > 0 && effectiveImg.heightMm > 0) {
+      try {
+        const { url, format } = await ensureJpegOrPng(effectiveImg.dataUrl)
+        doc.addImage(url, format, pos.x, pos.y, effectiveImg.widthMm, effectiveImg.heightMm)
+      } catch { /* skip */ }
+    }
+  }
 }
 
 // ── Main export ─────────────────────────────────────────────────────────────
@@ -870,10 +936,8 @@ export async function exportCoursePdf(
   // All controls page (no legs, just control symbols with codes)
   if (options.allControls && project.controls.length > 0) {
     const acL = project.allControlsLayout
-    const acPageBase = acL ? (PAGE_SIZES[acL.pageSize] ?? PAGE_SIZES.a4) : (PAGE_SIZES[options.pageSize] ?? PAGE_SIZES.a4)
     const acOrient = acL?.orientation ?? options.orientation
-    const acPw = acOrient === 'landscape' ? acPageBase.h : acPageBase.w
-    const acPh = acOrient === 'landscape' ? acPageBase.w : acPageBase.h
+    const { w: acPw, h: acPh } = pageDimsFor(acL?.pageSize ?? options.pageSize, acOrient)
     const acOrientFlag = acOrient === 'landscape' ? 'l' : 'p'
     const acScale = acL?.printScale ?? options.scaleOverrides?.[ALL_CONTROLS_ID] ?? options.printScale
     const { w: acPrintableW, h: acPrintableH } = printableSize(acPw, acPh, acL?.mapBorder)
@@ -888,27 +952,10 @@ export async function exportCoursePdf(
           if (pageIndex > 0) doc.addPage([acPw, acPh], acOrientFlag)
           pageIndex++
 
-          const { x: ox, y: oy } = options.offsets?.[ALL_CONTROLS_ID] ?? { x: 0, y: 0 }
-          let viewCenterX: number, viewCenterY: number
-          if (acL && !useTiling) {
-            const mc = mapToMm(acL.mapCenter, project.map, acScale)
-            viewCenterX = mc.x + ox
-            viewCenterY = mc.y + oy
-          } else if (useTiling) {
-            viewCenterX = bounds.minX + ox + col * (acPrintableW - TILE_OVERLAP) + acPrintableW / 2
-            viewCenterY = bounds.minY + oy + row * (acPrintableH - TILE_OVERLAP) + acPrintableH / 2
-          } else {
-            viewCenterX = bounds.centerX + ox
-            viewCenterY = bounds.centerY + oy
-          }
-
-          const cx = acPw / 2
-          const cy = acPh / 2
-
-          function toPage(pt: MapPoint): Pos {
-            const mm = mapToMm(pt, project.map, acScale)
-            return { x: cx + (mm.x - viewCenterX), y: cy + (mm.y - viewCenterY) }
-          }
+          const offset = options.offsets?.[ALL_CONTROLS_ID] ?? { x: 0, y: 0 }
+          const tile = useTiling ? { col, row, printableW: acPrintableW, printableH: acPrintableH } : null
+          const viewCenter = computeViewCenter(acL, bounds, project.map, acScale, offset, tile)
+          const toPage = makeToPage(project.map, acScale, viewCenter, { x: acPw / 2, y: acPh / 2 })
 
           await embedMap(toPage, acPw, acPh)
 
@@ -946,43 +993,8 @@ export async function exportCoursePdf(
           const northSvg = renderNorthArrows(pageAnns, mapScale, allCtrlSpec, 1)
           if (northSvg) await embedSvg(doc, northSvg, acPw, acPh)
 
-          // Border
-          const acBorder = acL?.mapBorder
-          if (acBorder) {
-            doc.setFillColor(255, 255, 255)
-            doc.rect(0, 0, acPw, acBorder.y, 'F')
-            doc.rect(0, acBorder.y + acBorder.height, acPw, acPh - acBorder.y - acBorder.height, 'F')
-            doc.rect(0, acBorder.y, acBorder.x, acBorder.height, 'F')
-            doc.rect(acBorder.x + acBorder.width, acBorder.y, acPw - acBorder.x - acBorder.width, acBorder.height, 'F')
-            const [r, g, b] = hexToRgb(acBorder.color)
-            doc.setDrawColor(r, g, b)
-            doc.setLineWidth(acBorder.strokeWidth)
-            doc.rect(acBorder.x, acBorder.y, acBorder.width, acBorder.height, 'S')
-          }
-
-          let overlaySvg = ''
-          for (const sb of project.scaleBars) {
-            const overridePos = acL?.overlayPositions?.[sb.id]
-            const effectiveSb = overridePos ? { ...sb, position: overridePos } : sb
-            overlaySvg += renderScaleBar({ ...effectiveSb, position: toPage(effectiveSb.position) }, acScale, 1)
-          }
-          for (const tl of project.textLabels) {
-            const overridePos = acL?.overlayPositions?.[tl.id]
-            const effectiveTl = overridePos ? { ...tl, position: overridePos } : tl
-            overlaySvg += renderTextLabel({ ...effectiveTl, position: toPage(effectiveTl.position) }, 1)
-          }
-          if (overlaySvg) await embedSvg(doc, overlaySvg, acPw, acPh)
-          for (const img of project.imageOverlays) {
-            const overridePos = acL?.overlayPositions?.[img.id]
-            const effectiveImg = overridePos ? { ...img, position: overridePos } : img
-            const pos = toPage(effectiveImg.position)
-            if (effectiveImg.widthMm > 0 && effectiveImg.heightMm > 0) {
-              try {
-                const { url, format } = await ensureJpegOrPng(effectiveImg.dataUrl)
-                doc.addImage(url, format, pos.x, pos.y, effectiveImg.widthMm, effectiveImg.heightMm)
-              } catch { /* skip */ }
-            }
-          }
+          if (acL?.mapBorder) drawBorderMask(doc, acL.mapBorder, acPw, acPh)
+          await drawPageOverlays(doc, project, acL?.overlayPositions, toPage, acScale, acPw, acPh)
 
           // Clue sheet on all-controls page
           if (acL?.clueSheet.visible && project.controls.length > 0) {
@@ -993,12 +1005,18 @@ export async function exportCoursePdf(
               for (let pi = 0; pi < acBreaks.length + 1; pi++) {
                 const partPos = partPositions[pi] ?? { x: MARGIN, y: MARGIN }
                 if (partPos.x < 0 || partPos.x > acPw || partPos.y < 0 || partPos.y > acPh) continue
-                drawDescriptionSheetOverlayPart(doc, acCourse, project.controls, partPos.x, partPos.y, pi, acBreaks, 0, undefined, undefined, false, project.meta.name, 0, undefined, project.clueSheetFontSize, project.clueSheetOverlayColor, false)
+                drawDescriptionSheetOverlayPart(doc, acCourse, project.controls, partPos.x, partPos.y, pi, acBreaks, {
+                  distanceM: 0, eventName: project.meta.name,
+                  cellSize: project.clueSheetFontSize, inkColor: project.clueSheetOverlayColor,
+                })
               }
             } else {
               const sheetPos = acL.clueSheet
               if (sheetPos.x >= 0 && sheetPos.x <= acPw && sheetPos.y >= 0 && sheetPos.y <= acPh) {
-                drawDescriptionSheetOverlay(doc, acCourse, project.controls, sheetPos.x, sheetPos.y, 0, undefined, undefined, false, project.meta.name, 0, undefined, project.clueSheetFontSize, project.clueSheetOverlayColor, false)
+                drawDescriptionSheetOverlay(doc, acCourse, project.controls, sheetPos.x, sheetPos.y, {
+                  distanceM: 0, eventName: project.meta.name,
+                  cellSize: project.clueSheetFontSize, inkColor: project.clueSheetOverlayColor,
+                })
               }
             }
           }
@@ -1008,20 +1026,7 @@ export async function exportCoursePdf(
     }
   }
 
-  const pendingSheets: Array<{
-    course: Course
-    distance: number
-    textDescriptions?: boolean
-    legDistances?: number[]
-    trailingFlip: boolean
-    trailingExchange: boolean
-    eventName: string
-    seqOffset: number
-    restartControlId?: string
-    cellSize?: number
-    inkColor?: string
-    inlineExchanges?: Map<string, 'exchange' | 'flip'>
-  }> = []
+  const pendingSheets: Array<{ course: Course } & DescSheetOpts> = []
 
   for (const course of courses) {
     const oKey = optionKey(course)
@@ -1040,54 +1045,15 @@ export async function exportCoursePdf(
       // Per-submap layout: each submap of an exchange/flip course is placed independently.
       const sLayout = layout ? (submapLayoutView(layout, submap.index) ?? layout) : undefined
       const courseScale = sLayout?.printScale ?? options.scaleOverrides?.[smKey] ?? options.scaleOverrides?.[oKey] ?? options.printScale
-      let seqOffset = 0
-      let restartControlId: string | undefined
-      let clueSheetControls = submap.controls
-      // Break indices are stored against the full submap control list; when the
-      // restart row is hidden they must shift with the sliced list.
-      let sheetBreaks = sLayout?.clueSheetBreaks
-      if (hasSubmaps && submap.index > 0) {
-        const cMap = controlsById(project.controls)
-        for (const cc of course.controls) {
-          const c = cMap.get(cc.controlId)
-          if (c?.type === 'control') seqOffset++
-          if (cc.id === submap.controls[0].id) break
-        }
-        if (project.clueSheetHideSubmapRestart) {
-          ;({ controls: clueSheetControls, breaks: sheetBreaks } =
-            clueSheetHiddenRestartView(submap.controls, sheetBreaks))
-        }
-        const firstCtrl = cMap.get(submap.controls[0].controlId)
-        if (firstCtrl) restartControlId = firstCtrl.id
-      }
+      const plan = buildPagePlan(course, submap.index, project.controls, !!project.clueSheetHideSubmapRestart, sLayout?.clueSheetBreaks)
+      const { pageCourse, clueSheetCourse, sheetBreaks, seqOffset, restartControlId, trailingFlip, trailingExchange } = plan
 
-      const pageCourse = hasSubmaps
-        ? { ...course, controls: submap.controls, name: `${course.name} - ${submap.index + 1}` }
-        : course
-      const clueSheetCourse = clueSheetControls !== submap.controls
-        ? { ...pageCourse, controls: clueSheetControls }
-        : pageCourse
-
-      const sPageBase = sLayout ? (PAGE_SIZES[sLayout.pageSize] ?? PAGE_SIZES.a4) : (PAGE_SIZES[options.pageSize] ?? PAGE_SIZES.a4)
       const sOrient = sLayout?.orientation ?? options.orientation
-      const cpw = sOrient === 'landscape' ? sPageBase.h : sPageBase.w
-      const cph = sOrient === 'landscape' ? sPageBase.w : sPageBase.h
+      const { w: cpw, h: cph } = pageDimsFor(sLayout?.pageSize ?? options.pageSize, sOrient)
       const cOrientFlag = sOrient === 'landscape' ? 'l' : 'p'
-      // Border-clamped so the tile grid matches checkTilingForCourseObj's page
-      // count. ponytail: tiles still center on the page, an off-center border
+      // ponytail: tiles still center on the page, an off-center border
       // shifts the crop slightly — center tiles inside the border if it matters.
       const { w: cPrintableW, h: cPrintableH } = printableSize(cpw, cph, sLayout?.mapBorder)
-
-      let trailingFlip = false
-      let trailingExchange = false
-      if (hasSubmaps && submap.index < submaps.length - 1) {
-        const lastCc = submap.controls[submap.controls.length - 1]
-        if (lastCc?.exchangeMode === 'flip') {
-          trailingFlip = true
-        } else if (lastCc?.exchangeMode === 'exchange') {
-          trailingExchange = true
-        }
-      }
 
       // Each submap centers on its own controls (or its stored mapCenter).
       const bounds = courseBoundsMm(pageCourse, project.controls, project.map, courseScale, project.spec)
@@ -1102,31 +1068,10 @@ export async function exportCoursePdf(
           if (pageIndex > 0) doc.addPage([cpw, cph], cOrientFlag)
           pageIndex++
 
-          const { x: ox, y: oy } = options.offsets?.[smKey] ?? options.offsets?.[oKey] ?? { x: 0, y: 0 }
-          let viewCenterX: number, viewCenterY: number
-          if (sLayout && !useTiling) {
-            const mc = mapToMm(sLayout.mapCenter, project.map, courseScale)
-            viewCenterX = mc.x + ox
-            viewCenterY = mc.y + oy
-          } else {
-            if (useTiling && bounds) {
-              viewCenterX = bounds.minX + ox + col * (cPrintableW - TILE_OVERLAP) + cPrintableW / 2
-              viewCenterY = bounds.minY + oy + row * (cPrintableH - TILE_OVERLAP) + cPrintableH / 2
-            } else if (bounds) {
-              viewCenterX = bounds.centerX + ox
-              viewCenterY = bounds.centerY + oy
-            } else {
-              viewCenterX = 0; viewCenterY = 0
-            }
-          }
-
-          const cx = cpw / 2
-          const cy = cph / 2
-
-          function toPage(pt: MapPoint): Pos {
-            const mm = mapToMm(pt, project.map, courseScale)
-            return { x: cx + (mm.x - viewCenterX), y: cy + (mm.y - viewCenterY) }
-          }
+          const offset = options.offsets?.[smKey] ?? options.offsets?.[oKey] ?? { x: 0, y: 0 }
+          const tile = useTiling ? { col, row, printableW: cPrintableW, printableH: cPrintableH } : null
+          const viewCenter = computeViewCenter(sLayout, bounds, project.map, courseScale, offset, tile)
+          const toPage = makeToPage(project.map, courseScale, viewCenter, { x: cpw / 2, y: cph / 2 })
 
           await embedMap(toPage, cpw, cph)
 
@@ -1152,46 +1097,8 @@ export async function exportCoursePdf(
           const northSvg = renderNorthArrows(pageAnns, courseScale, courseSpec, 1)
           if (northSvg) await embedSvg(doc, northSvg, cpw, cph)
 
-          const mb = sLayout?.mapBorder
-          if (mb) {
-            const bx = mb.x
-            const by = mb.y
-            const bw = mb.width
-            const bh = mb.height
-            doc.setFillColor(255, 255, 255)
-            doc.rect(0, 0, cpw, by, 'F')
-            doc.rect(0, by + bh, cpw, cph - by - bh, 'F')
-            doc.rect(0, by, bx, bh, 'F')
-            doc.rect(bx + bw, by, cpw - bx - bw, bh, 'F')
-            const [r, g, b] = hexToRgb(mb.color)
-            doc.setDrawColor(r, g, b)
-            doc.setLineWidth(mb.strokeWidth)
-            doc.rect(bx, by, bw, bh, 'S')
-          }
-
-          let overlaySvg = ''
-          for (const sb of project.scaleBars) {
-            const overridePos = sLayout?.overlayPositions?.[sb.id]
-            const effectiveSb = overridePos ? { ...sb, position: overridePos } : sb
-            overlaySvg += renderScaleBar({ ...effectiveSb, position: toPage(effectiveSb.position) }, courseScale, 1)
-          }
-          for (const tl of project.textLabels) {
-            const overridePos = sLayout?.overlayPositions?.[tl.id]
-            const effectiveTl = overridePos ? { ...tl, position: overridePos } : tl
-            overlaySvg += renderTextLabel({ ...effectiveTl, position: toPage(effectiveTl.position) }, 1)
-          }
-          if (overlaySvg) await embedSvg(doc, overlaySvg, cpw, cph)
-          for (const img of project.imageOverlays) {
-            const overridePos = sLayout?.overlayPositions?.[img.id]
-            const effectiveImg = overridePos ? { ...img, position: overridePos } : img
-            const pos = toPage(effectiveImg.position)
-            if (effectiveImg.widthMm > 0 && effectiveImg.heightMm > 0) {
-              try {
-                const { url, format } = await ensureJpegOrPng(effectiveImg.dataUrl)
-                doc.addImage(url, format, pos.x, pos.y, effectiveImg.widthMm, effectiveImg.heightMm)
-              } catch { /* skip */ }
-            }
-          }
+          if (sLayout?.mapBorder) drawBorderMask(doc, sLayout.mapBorder, cpw, cph)
+          await drawPageOverlays(doc, project, sLayout?.overlayPositions, toPage, courseScale, cpw, cph)
           if ((descMode === 'on-map' || descMode === 'both') && pageCourse.controls.length > 0) {
             const dist = computeCourseDistances(pageCourse, project.controls, project.map, project.measuredLegs)
             const sheetTotal = hasSubmaps ? fullCourseDistance : resolveCourseLength(course, dist)
@@ -1205,12 +1112,20 @@ export async function exportCoursePdf(
                   ?? partPositions[pi]
                   ?? { x: MARGIN, y: MARGIN }
                 if (partPos.x < 0 || partPos.x > cpw || partPos.y < 0 || partPos.y > cph) continue
-                drawDescriptionSheetOverlayPart(doc, clueSheetCourse, project.controls, partPos.x, partPos.y, pi, breaks, sheetTotal, course.textDescriptions, dist.legs, trailingFlip, project.meta.name, seqOffset, restartControlId, project.clueSheetFontSize, project.clueSheetOverlayColor, trailingExchange)
+                drawDescriptionSheetOverlayPart(doc, clueSheetCourse, project.controls, partPos.x, partPos.y, pi, breaks, {
+                  distanceM: sheetTotal, textDescriptions: course.textDescriptions, legDistances: dist.legs,
+                  trailingFlip, trailingExchange, eventName: project.meta.name, seqOffset, restartControlId,
+                  cellSize: project.clueSheetFontSize, inkColor: project.clueSheetOverlayColor,
+                })
               }
             } else {
               const sheetPos = options.sheetPositions?.[smKey] ?? options.sheetPositions?.[oKey] ?? sLayout?.clueSheet ?? { x: MARGIN, y: MARGIN }
               if (sheetPos.x >= 0 && sheetPos.x <= cpw && sheetPos.y >= 0 && sheetPos.y <= cph) {
-                drawDescriptionSheetOverlay(doc, clueSheetCourse, project.controls, sheetPos.x, sheetPos.y, sheetTotal, course.textDescriptions, dist.legs, trailingFlip, project.meta.name, seqOffset, restartControlId, project.clueSheetFontSize, project.clueSheetOverlayColor, trailingExchange)
+                drawDescriptionSheetOverlay(doc, clueSheetCourse, project.controls, sheetPos.x, sheetPos.y, {
+                  distanceM: sheetTotal, textDescriptions: course.textDescriptions, legDistances: dist.legs,
+                  trailingFlip, trailingExchange, eventName: project.meta.name, seqOffset, restartControlId,
+                  cellSize: project.clueSheetFontSize, inkColor: project.clueSheetOverlayColor,
+                })
               }
             }
           }
@@ -1221,7 +1136,7 @@ export async function exportCoursePdf(
       if ((descMode === 'separate' || descMode === 'both') && clueSheetCourse.controls.length > 0 && (!hasSubmaps || project.clueSheetSplitSubmaps)) {
         const dist = computeCourseDistances(pageCourse, project.controls, project.map, project.measuredLegs)
         const sheetTotal = hasSubmaps ? fullCourseDistance : resolveCourseLength(course, dist)
-        pendingSheets.push({ course: clueSheetCourse, distance: sheetTotal, textDescriptions: course.textDescriptions, legDistances: dist.legs, trailingFlip, trailingExchange, eventName: project.meta.name, seqOffset, restartControlId, cellSize: project.clueSheetFontSize, inkColor: project.clueSheetSeparateColor })
+        pendingSheets.push({ course: clueSheetCourse, distanceM: sheetTotal, textDescriptions: course.textDescriptions, legDistances: dist.legs, trailingFlip, trailingExchange, eventName: project.meta.name, seqOffset, restartControlId, cellSize: project.clueSheetFontSize, inkColor: project.clueSheetSeparateColor })
       }
     }
 
@@ -1235,16 +1150,14 @@ export async function exportCoursePdf(
       }
       const dist = computeCourseDistances(course, project.controls, project.map, project.measuredLegs)
       const sheetTotal = resolveCourseLength(course, dist)
-      pendingSheets.push({ course, distance: sheetTotal, textDescriptions: course.textDescriptions, legDistances: dist.legs, trailingFlip: false, trailingExchange: false, eventName: project.meta.name, seqOffset: 0, restartControlId: undefined, cellSize: project.clueSheetFontSize, inkColor: project.clueSheetSeparateColor, inlineExchanges })
+      pendingSheets.push({ course, distanceM: sheetTotal, textDescriptions: course.textDescriptions, legDistances: dist.legs, eventName: project.meta.name, cellSize: project.clueSheetFontSize, inkColor: project.clueSheetSeparateColor, inlineExchanges })
     }
   }
 
   // Tile clue sheets at the end — fill each page with as many copies as fit
   const TILE_GAP = 3
   for (const s of pendingSheets) {
-    const tilePageBase = PAGE_SIZES[options.pageSize] ?? PAGE_SIZES.a4
-    const tpw = options.orientation === 'landscape' ? tilePageBase.h : tilePageBase.w
-    const tph = options.orientation === 'landscape' ? tilePageBase.w : tilePageBase.h
+    const { w: tpw, h: tph } = pageDims(options)
     const tOrient = options.orientation === 'landscape' ? 'l' : 'p'
 
     const extraRows = s.inlineExchanges?.size ?? 0
@@ -1258,7 +1171,7 @@ export async function exportCoursePdf(
     if (size.height > ph - 2 * TILE_GAP) {
       doc.addPage([pw, ph], po)
       pageIndex++
-      drawDescriptionSheet(doc, s.course, project.controls, pw, ph, s.distance, s.textDescriptions, s.legDistances, s.trailingFlip, s.eventName, s.seqOffset, s.restartControlId, s.cellSize, s.inkColor, s.trailingExchange, s.inlineExchanges)
+      drawDescriptionSheet(doc, s.course, project.controls, pw, ph, s)
       continue
     }
 
@@ -1274,7 +1187,7 @@ export async function exportCoursePdf(
       for (let c = 0; c < cols; c++) {
         const x = startX + c * (size.width + TILE_GAP)
         const y = startY + r * (size.height + TILE_GAP)
-        drawDescriptionSheetOverlay(doc, s.course, project.controls, x, y, s.distance, s.textDescriptions, s.legDistances, s.trailingFlip, s.eventName, s.seqOffset, s.restartControlId, s.cellSize, s.inkColor, s.trailingExchange, s.inlineExchanges)
+        drawDescriptionSheetOverlay(doc, s.course, project.controls, x, y, s)
       }
     }
   }

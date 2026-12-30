@@ -6,6 +6,7 @@ import type {
 } from '../types'
 import type { LoadedMap } from '../lib/mapLoader'
 import type { CloudUser, VersionEntry, ShareRole } from '../lib/sync'
+import type { FeatureIndex } from '../lib/mapFeatures'
 
 export type CourseViewMode = 'single' | 'all-controls' | 'all-courses'
 
@@ -101,10 +102,12 @@ export interface AppActions {
   beginMoveControlLabel: (label?: string) => void
   moveControlLabel: (id: string, offset: MapPoint) => void
   deleteControl: (id: string) => void
-  updateControlCode: (id: string, code: number) => void
+  updateControlId: (id: string, text: string) => void
   updateControlLabel: (id: string, label: string) => void
   updateControlPoints: (id: string, points: number | undefined) => void
   updateControlDescription: (id: string, field: string, value: string | undefined) => void
+  autoFillDescription: (controlId: string) => Promise<void>
+  bulkAutoFillDescriptions: () => Promise<{ filled: number; unclear: number; empty: number } | null>
   updateSkipCodes: (codes: number[]) => void
   reassignControlIds: () => void
 
@@ -221,6 +224,7 @@ export interface AppActions {
   setPendingImage: (data: { dataUrl: string; filename: string; naturalWidth: number; naturalHeight: number } | null) => void
 
   setLoadedMap: (map: LoadedMap | null) => void
+  ensureFeatureIndex: () => Promise<FeatureIndex | null>
 
   setActiveTool: (tool: ActiveTool) => void
   setSelectedControl: (id: string | null) => void

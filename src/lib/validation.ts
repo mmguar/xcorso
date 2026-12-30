@@ -1,5 +1,5 @@
 import type { Project, Control, Course, MapConfig, MapPoint } from '../types'
-import { controlsById, computeSubmaps } from './courseUtils'
+import { controlsById, computeSubmaps, defaultControlLabel } from './courseUtils'
 import { distance } from './geometry'
 import { mapUnitsToMetres } from './distance'
 
@@ -192,12 +192,12 @@ export function validateProject(project: Project): ValidationResult {
     criteria.push({ id: 'duplicate-in-course', severity: 'warning', issues })
   }
 
-  // 7. Duplicate codes (same type, different controls)
+  // 7. Duplicate displayed IDs (same type, different controls)
   {
     const issues: ValidationIssue[] = []
     const byCodeType = new Map<string, Control[]>()
     for (const ctrl of controls) {
-      const k = `${ctrl.code}:${ctrl.type}`
+      const k = `${defaultControlLabel(ctrl).toUpperCase()}:${ctrl.type}`
       const list = byCodeType.get(k) ?? []
       list.push(ctrl)
       byCodeType.set(k, list)

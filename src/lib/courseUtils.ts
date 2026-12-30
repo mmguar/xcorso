@@ -34,6 +34,18 @@ export function defaultControlLabel(control: { type: string; code: number; label
   return String(control.code)
 }
 
+/** Parse a user-typed control ID. Digits set the numeric code; anything else is
+ * a custom label. Returns null when invalid: separators are rejected because the
+ * "add controls by code" input splits on them. */
+export function parseControlId(text: string): { code: number } | { label: string } | null {
+  const id = text.trim()
+  if (/^\d+$/.test(id)) {
+    const code = parseInt(id, 10)
+    return code > 0 ? { code } : null
+  }
+  return id && !/[\s,;-]/.test(id) ? { label: id } : null
+}
+
 const DEFAULT_PX_PER_MM = 4
 
 export function unitsPerMm(map: MapConfig): number {
@@ -245,6 +257,118 @@ export function generateAllPermutations(course: Course): CourseVariation[] {
       })),
     } satisfies CourseVariation
   })
+}
+
+/**
+ * Bring loops and variations back in line with `course.controls`. Must run
+ * after every change to a course's controls or loops: branches are derived from
+ * the fork visits, so a stale loop drops branches or repeats the fork in the
+ * exported variations. Drops loops with fewer than two branches. Variations
+ * whose branch orders survive keep their id and relay leg.
+ * Mutates the (draft) course in place.
+ */
+export function syncLoopVariations(course: Course): void {
+  if (!course.loops) return
+  const visits = (id: string) => course.controls.filter(cc => cc.controlId === id).length
+  const loops: CourseLoop[] = []
+  for (const loop of course.loops) {
+    const first = visits(loop.forkControlId)
+    const second = loop.forkControlId2 ? visits(loop.forkControlId2) : 0
+    const branches = first + second - 1
+    if (branches < 2 || first === 0 || (loop.forkControlId2 && second === 0)) continue
+    loops.push(loop.branchNames.length === branches ? loop : {
+      ...loop,
+      branchNames: Array.from({ length: branches }, (_, i) => String.fromCharCode(65 + i)),
+    })
+  }
+  if (loops.length === 0) {
+    course.loops = undefined
+    course.variations = undefined
+    return
+  }
+  course.loops = loops
+
+  const key = (v: CourseVariation) => loops
+    .map(l => v.loopOrders.find(lo => lo.loopId === l.id)?.order.join(',') ?? '-')
+    .join('|')
+  const previous = new Map<string, CourseVariation>()
+  for (const v of course.variations ?? []) {
+    const k = key(v)
+    // Removing a loop merges variations: prefer one that has a relay leg.
+    if (!previous.has(k) || (previous.get(k)!.relayLeg == null && v.relayLeg != null)) previous.set(k, v)
+  }
+  course.variations = generateAllPermutations(course).map(v => {
+    const old = previous.get(key(v))
+    return old ? { ...v, id: old.id, ...(old.relayLeg != null ? { relayLeg: old.relayLeg } : {}) } : v
+  })
+}
+
+export function clueSheetHiddenRestartView(
+  controls: CourseControl[],
+  breaks: number[] | undefined,
+): { controls: CourseControl[]; breaks: number[] | undefined } {
+  return {
+    controls: controls.slice(1),
+    breaks: breaks?.map(b => b - 1).filter(b => b > 0),
+  }
+}
+
+// ─── Page plan ────────────────────────────────────────────────────────────
+
+export interface PagePlan {
+  pageCourse: Course
+  clueSheetCourse: Course
+  sheetBreaks: number[] | undefined
+  seqOffset: number
+  restartControlId: string | undefined
+  trailingFlip: boolean
+  trailingExchange: boolean
+}
+
+export function buildPagePlan(
+  course: Course,
+  submapIndex: number,
+  controls: Control[],
+  hideSubmapRestart: boolean,
+  sheetBreaks: number[] | undefined,
+): PagePlan {
+  const submaps = computeSubmaps(course)
+  const hasSubmaps = submaps.length > 1
+  const submap = hasSubmaps ? submaps[submapIndex] : submaps[0]
+
+  const pageCourse = hasSubmaps
+    ? { ...course, controls: submap.controls, name: `${course.name} - ${submap.index + 1}` }
+    : course
+
+  let seqOffset = 0
+  let restartControlId: string | undefined
+  let clueSheetControls = submap.controls
+  let breaks = sheetBreaks
+
+  if (hasSubmaps && submap.index > 0) {
+    const cMap = controlsById(controls)
+    seqOffset = submaps.slice(0, submap.index).reduce((s, sm) =>
+      s + sm.controls.filter(c => cMap.get(c.controlId)?.type === 'control').length, 0)
+    if (hideSubmapRestart) {
+      ;({ controls: clueSheetControls, breaks } = clueSheetHiddenRestartView(submap.controls, breaks))
+    }
+    const firstCtrl = cMap.get(submap.controls[0]?.controlId)
+    if (firstCtrl) restartControlId = firstCtrl.id
+  }
+
+  const clueSheetCourse = clueSheetControls !== submap.controls
+    ? { ...pageCourse, controls: clueSheetControls }
+    : pageCourse
+
+  let trailingFlip = false
+  let trailingExchange = false
+  if (hasSubmaps && submap.index < submaps.length - 1) {
+    const lastCc = submap.controls[submap.controls.length - 1]
+    if (lastCc?.exchangeMode === 'flip') trailingFlip = true
+    else if (lastCc?.exchangeMode === 'exchange') trailingExchange = true
+  }
+
+  return { pageCourse, clueSheetCourse, sheetBreaks: breaks, seqOffset, restartControlId, trailingFlip, trailingExchange }
 }
 
 /** Synthetic course wrapping all project controls, sorted by code. Used for

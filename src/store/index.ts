@@ -4,6 +4,8 @@ import type { EditorState, Store, StoreHelpers, UndoEntry } from './types'
 import { defaultEditor } from './types'
 import { debouncedSave, loadProject as loadPersistedProject, setActiveId, flushSave, getSyncMeta, setSyncMeta, clearSyncMeta } from '../lib/persistence'
 import * as persistence from '../lib/persistence'
+import { buildFeatureIndex } from '../lib/mapFeatures'
+import type { FeatureIndex } from '../lib/mapFeatures'
 import { uploadProject, downloadProject, createCloudProject, hashMap, hashProject, makeSyncMeta, fetchHistory, restoreVersion as restoreCloudVersion, fetchCloudProjects, fetchSharedProjects } from '../lib/sync'
 import type { SyncMeta } from '../lib/sync'
 import { normalizeProject } from '../lib/projectFile'
@@ -165,6 +167,61 @@ export const useStore = create<Store>((set, get) => {
   const h: StoreHelpers = { mutateProject, mutateProjectSilent, pushUndoSnapshot }
   const layoutH: StoreHelpers = { mutateProject: mutateProjectLayout, mutateProjectSilent: mutateProjectLayoutSilent, pushUndoSnapshot: pushUndoSnapshotLayout }
 
+  // Facts about the map file itself (identity, bounds, georeference). The file
+  // isn't undoable — its bytes aren't in the undo snapshots — so patch every
+  // history entry too: undo keeps working and never desyncs the map config.
+  function patchMapEverywhere(patch: Partial<Project['map']>, extra: Partial<Store> = {}) {
+    const { project, projectRole, undoStack, redoStack, projectRevision } = get()
+    if (!project || projectRole === 'viewer' || project.locked) return
+    const retarget = (p: Project): Project => ({ ...p, map: { ...p.map, ...patch } })
+    const cur = retarget(project)
+    cur.meta = { ...cur.meta, updatedAt: new Date().toISOString() }
+    set({
+      ...extra,
+      project: cur,
+      projectRevision: projectRevision + 1,
+      syncStatus: 'idle',
+      undoStack: undoStack.map(e => ({ ...e, project: retarget(e.project) })),
+      redoStack: redoStack.map(e => ({ ...e, project: retarget(e.project) })),
+    })
+  }
+
+  // Built on first use, once per map file.
+  const featureIndexes = new WeakMap<ArrayBuffer, Promise<FeatureIndex | null>>()
+
+  // Cloud projects created but not uploaded to yet, by local project id. Reused
+  // on retry so a failing first upload doesn't leave an empty one each time.
+  const pendingCloudIds = new Map<string, string>()
+  async function createCloudProjectOnce(projectId: string, name: string): Promise<string | null> {
+    const pending = pendingCloudIds.get(projectId)
+    if (pending) return pending
+    const cloudId = await createCloudProject(name)
+    if (cloudId) pendingCloudIds.set(projectId, cloudId)
+    return cloudId
+  }
+
+  // Shared by syncProject/saveSnapshot: resolve the stored sync meta, creating
+  // the cloud project on first sync. Owned projects only — creating one for a
+  // shared project would silently fork it into this user's account. Returns
+  // null (with syncStatus already set to 'error') when that fails.
+  async function ensureSyncMeta(projectId: string, projectName: string, projectRole: string): Promise<SyncMeta | null> {
+    const syncMeta = await getSyncMeta(projectId)
+    if (syncMeta) return syncMeta
+    if (projectRole !== 'owner') { set({ syncStatus: 'error' }); return null }
+    const cloudId = await createCloudProjectOnce(projectId, projectName)
+    if (!cloudId) { set({ syncStatus: 'error' }); return null }
+    return { cloudId, syncVersion: 0, syncedAt: '', mapHash: null }
+  }
+
+  // Finish a successful upload of `projectId` as it was at `revision`. Edits
+  // made while it was in flight weren't sent, so the project isn't "synced";
+  // and if another project is open by now, its status isn't ours to touch.
+  function settleSync(projectId: string, revision: number) {
+    pendingCloudIds.delete(projectId)
+    if (get().projectId !== projectId) return
+    set({ syncStatus: get().projectRevision === revision ? 'synced' : 'idle' })
+  }
+
   return {
     projectId: null,
     project: null,
@@ -204,7 +261,7 @@ export const useStore = create<Store>((set, get) => {
         overprintMode: 'simulated',
       }
       const rev = get().projectRevision + 1
-      set({ projectId: id, project, mapFileData: mapData, loadedMap: null, undoStack: [], redoStack: [], projectRevision: rev, loadedRevision: rev })
+      set({ projectId: id, project, mapFileData: mapData, loadedMap: null, undoStack: [], redoStack: [], editor: defaultEditor, syncStatus: 'idle', syncConflict: null, projectRole: 'owner', projectRevision: rev, loadedRevision: rev })
       // An auto-sync armed for the previous project must not fire on this one
       // — it could even first-sync-create a cloud copy uninvited.
       if (syncTimer) { clearTimeout(syncTimer); syncTimer = null }
@@ -224,7 +281,9 @@ export const useStore = create<Store>((set, get) => {
       if (!project.scaleBars) project.scaleBars = []
       if (!project.textLabels) project.textLabels = []
       if (!project.imageOverlays) project.imageOverlays = []
-      const projectId = id ?? get().projectId ?? crypto.randomUUID()
+      // No id = a new project. Never fall back to the open project's id: that
+      // would overwrite it in IDB, and in the cloud on the next sync.
+      const projectId = id ?? crypto.randomUUID()
       const rev = get().projectRevision + 1
       set({ projectId, project, mapFileData: mapData, loadedMap: null, undoStack: [], redoStack: [], editor: defaultEditor, syncStatus: 'idle', syncConflict: null, projectRole: role ?? 'owner', projectRevision: rev, loadedRevision: rev })
       // An auto-sync armed for the previous project must not fire on this one
@@ -256,45 +315,31 @@ export const useStore = create<Store>((set, get) => {
 
     setMapScaleMeasurement: (p1, p2, realWorldMeters, renderScale) => {
       const pixelDist = distance(p1, p2)
-      const effectiveDist = renderScale ? pixelDist / renderScale : pixelDist
+      // PDFs have a real paper size: rendered px → points (1/72 inch) → mm.
+      // Bitmaps have none, so 1 px counts as 1 mm.
+      const paperMm = renderScale ? pixelDist / renderScale * 25.4 / 72 : pixelDist
       mutateProject(p => {
         p.map.scaleMeasurement = { p1, p2, realWorldMeters }
         p.map.scaleSource = 'manual'
-        p.map.scale = Math.round((realWorldMeters * 1000) / effectiveDist)
+        p.map.scale = Math.round((realWorldMeters * 1000) / paperMm)
       }, 'Calibrate map scale')
     },
 
     setMapDimensions: (width, height, originX, originY) => {
-      mutateProjectSilent(p => {
-        p.map = { ...p.map, width, height, originX, originY }
-      })
+      patchMapEverywhere({ width, height, originX, originY })
     },
 
     setMapGeoref: (georef) => {
-      mutateProjectSilent(p => {
-        p.map = { ...p.map, georef }
-      })
+      patchMapEverywhere({ georef })
     },
 
     replaceMapFile: (filename, type, mapData) => {
-      const { project, projectRole, undoStack, redoStack, projectRevision } = get()
-      if (!project || projectRole === 'viewer' || project.locked) return
-      // Not undoable: the map bytes aren't in the undo snapshots, so restoring
-      // an older map config would desync it from mapFileData. Instead, graft
-      // the new file identity onto every history entry — undo keeps working
-      // across the replacement and never reverts the map itself.
-      const retarget = (p: Project): Project => ({ ...p, map: { ...p.map, filename, type } })
-      const cur = retarget(project)
-      cur.meta = { ...cur.meta, updatedAt: new Date().toISOString() }
-      set({
-        project: cur,
-        mapFileData: mapData,
-        loadedMap: null,
-        projectRevision: projectRevision + 1,
-        syncStatus: 'idle',
-        undoStack: undoStack.map(e => ({ ...e, project: retarget(e.project) })),
-        redoStack: redoStack.map(e => ({ ...e, project: retarget(e.project) })),
-      })
+      // The old georeference doesn't describe the new file; loading the map
+      // sets it again if the file has one.
+      patchMapEverywhere(
+        { filename, type, georef: undefined },
+        { mapFileData: mapData, loadedMap: null },
+      )
     },
 
     // ── Domain slices ────────────────────────────────────────────────────
@@ -311,6 +356,20 @@ export const useStore = create<Store>((set, get) => {
     // ── Map rendering ────────────────────────────────────────────────────
 
     setLoadedMap: (map) => set({ loadedMap: map }),
+
+    ensureFeatureIndex: async () => {
+      const { mapFileData, project } = get()
+      if (!mapFileData || project?.map.type !== 'ocad') return null
+      let pending = featureIndexes.get(mapFileData)
+      if (!pending) {
+        pending = buildFeatureIndex(mapFileData)
+          .catch(e => { console.warn('Could not index map features:', e); return null })
+        featureIndexes.set(mapFileData, pending)
+      }
+      const index = await pending
+      // Another map may have been opened in the meantime.
+      return get().mapFileData === mapFileData ? index : null
+    },
 
     // ── Editor UI ─────────────────────────────────────────────────────────
 
@@ -511,34 +570,31 @@ export const useStore = create<Store>((set, get) => {
     setCloudUser: (user) => set({ cloudUser: user }),
 
     syncProject: async () => {
-      const { project, projectId, mapFileData, cloudUser, projectRole, syncStatus, syncConflict } = get()
-      if (!project || !projectId || !cloudUser || projectRole === 'viewer') return
+      const { project: current, projectId, projectRevision, mapFileData, cloudUser, projectRole, syncStatus, syncConflict } = get()
+      if (!current || !projectId || !cloudUser || projectRole === 'viewer') return
+      // The server only accepts OCAD maps.
+      if (current.map.type !== 'ocad') return
       // Re-entry guard: the 5-min auto-sync timer can fire mid-manual-sync or
       // while the conflict dialog is open; the loser of two concurrent uploads
       // 409s and raises a phantom conflict with identical content. Set
       // 'syncing' before the first await so the guard has no gap.
       if (syncStatus === 'syncing' || syncConflict) return
       set({ syncStatus: 'syncing' })
+      // Frozen copy: drags edit the current project in place, and the uploaded
+      // JSON and the recorded hash must describe the same content.
+      const project = cloneProject(current)
 
       await flushSave()
       try {
-        let syncMeta: SyncMeta | null = await getSyncMeta(projectId)
-
-        // First sync: create cloud project. Owned projects only — creating one
-        // for a shared project would silently fork it into this user's account.
-        if (!syncMeta) {
-          if (projectRole !== 'owner') { set({ syncStatus: 'error' }); return }
-          const cloudId = await createCloudProject(project.meta.name)
-          if (!cloudId) { set({ syncStatus: 'error' }); return }
-          syncMeta = { cloudId, syncVersion: 0, syncedAt: '', mapHash: null }
-        }
+        const syncMeta = await ensureSyncMeta(projectId, project.meta.name, projectRole)
+        if (!syncMeta) return
 
         const localMapHash = mapFileData ? await hashMap(mapFileData) : null
         const localProjectHash = await hashProject(project)
 
         // ponytail: skip upload if nothing changed since last sync
         if (syncMeta.syncVersion > 0 && localProjectHash === syncMeta.projectHash && localMapHash === syncMeta.mapHash) {
-          set({ syncStatus: 'synced' })
+          settleSync(projectId, projectRevision)
           return
         }
 
@@ -557,9 +613,9 @@ export const useStore = create<Store>((set, get) => {
             ...(syncMeta.role ? { role: syncMeta.role } : {}),
           }
           await setSyncMeta(projectId, updated)
-          set({ syncStatus: 'synced' })
+          settleSync(projectId, projectRevision)
         } else if (result.status === 'conflict') {
-          const remote = await downloadProject(syncMeta.cloudId, syncMeta.mapHash)
+          const remote = await downloadProject(syncMeta.cloudId, syncMeta.mapHash, false)
           if (remote) {
             set({
               syncStatus: 'idle',
@@ -577,6 +633,7 @@ export const useStore = create<Store>((set, get) => {
           // access revoked. A dangling cloudId means every future sync 404s
           // with no way out, so detach and recover here.
           await clearSyncMeta(projectId)
+          pendingCloudIds.delete(projectId)
           if (syncMeta.role) {
             // Shared copy: the share is gone, so this becomes an ordinary
             // local project owned by this user. Next sync uploads it as such.
@@ -584,12 +641,12 @@ export const useStore = create<Store>((set, get) => {
           } else {
             // Owned: re-create in the cloud and re-upload (no recursion — a
             // fresh project can legitimately 404 only on server breakage).
-            const cloudId = await createCloudProject(project.meta.name)
+            const cloudId = await createCloudProjectOnce(projectId, project.meta.name)
             if (!cloudId) { set({ syncStatus: 'error' }); return }
             const retry = await uploadProject(cloudId, project, mapFileData, localMapHash, null, 0)
             if (retry.status === 'ok') {
               await setSyncMeta(projectId, await makeSyncMeta(cloudId, retry.version, localMapHash, project))
-              set({ syncStatus: 'synced' })
+              settleSync(projectId, projectRevision)
             } else {
               set({ syncStatus: 'error' })
             }
@@ -603,21 +660,21 @@ export const useStore = create<Store>((set, get) => {
     },
 
     saveSnapshot: async () => {
-      const { project, projectId, mapFileData, cloudUser, projectRole, syncStatus, syncConflict } = get()
-      if (!project || !projectId || !cloudUser || projectRole === 'viewer') return
+      const { project: current, projectId, projectRevision, mapFileData, cloudUser, projectRole, syncStatus, syncConflict } = get()
+      if (!current || !projectId || !cloudUser || projectRole === 'viewer') return
+      // The server only accepts OCAD maps.
+      if (current.map.type !== 'ocad') return
       // Same re-entry guard as syncProject.
       if (syncStatus === 'syncing' || syncConflict) return
       set({ syncStatus: 'syncing' })
+      // Frozen copy: drags edit the current project in place, and the uploaded
+      // JSON and the recorded hash must describe the same content.
+      const project = cloneProject(current)
 
       await flushSave()
       try {
-        let syncMeta: SyncMeta | null = await getSyncMeta(projectId)
-        if (!syncMeta) {
-          if (projectRole !== 'owner') { set({ syncStatus: 'error' }); return }
-          const cloudId = await createCloudProject(project.meta.name)
-          if (!cloudId) { set({ syncStatus: 'error' }); return }
-          syncMeta = { cloudId, syncVersion: 0, syncedAt: '', mapHash: null }
-        }
+        const syncMeta = await ensureSyncMeta(projectId, project.meta.name, projectRole)
+        if (!syncMeta) return
 
         const localMapHash = mapFileData ? await hashMap(mapFileData) : null
         const result = await uploadProject(
@@ -627,7 +684,7 @@ export const useStore = create<Store>((set, get) => {
 
         if (result.status === 'ok') {
           await setSyncMeta(projectId, await makeSyncMeta(syncMeta.cloudId, result.version, localMapHash, project, syncMeta.role))
-          set({ syncStatus: 'synced' })
+          settleSync(projectId, projectRevision)
           await get().fetchVersionHistory()
         } else if (result.status === 'conflict') {
           set({ syncStatus: 'error' })
@@ -668,8 +725,10 @@ export const useStore = create<Store>((set, get) => {
     },
 
     resolveConflict: async (keep) => {
-      const { syncConflict, projectId, project, mapFileData } = get()
+      const { syncConflict, projectId, project: current, mapFileData } = get()
       if (!syncConflict || !projectId) return
+      let revision = get().projectRevision
+      const project = current && cloneProject(current) // frozen, as in syncProject
 
       try {
         let ok = false
@@ -678,6 +737,7 @@ export const useStore = create<Store>((set, get) => {
           const remote = await downloadProject(syncConflict.cloudId, null)
           if (remote) {
             get().loadProject(remote.project, remote.mapData ?? mapFileData, projectId, role)
+            revision = get().projectRevision
             // remote.version, not syncConflict.serverVersion: the server may have
             // advanced since the 409, and recording the stale version makes the
             // next sync 409 again with identical content.
@@ -698,7 +758,8 @@ export const useStore = create<Store>((set, get) => {
             ok = true
           }
         }
-        set({ syncConflict: null, syncStatus: ok ? 'synced' : 'error' })
+        set({ syncConflict: null, ...(ok ? {} : { syncStatus: 'error' as const }) })
+        if (ok) settleSync(projectId, revision)
       } catch (e) {
         console.error('resolveConflict failed:', e)
         set({ syncConflict: null, syncStatus: 'error' })
@@ -739,7 +800,7 @@ export const useStore = create<Store>((set, get) => {
 
         if (project && dirty) {
           // Local unsynced edits + remote newer = conflict
-          const remote = await downloadProject(syncMeta.cloudId, syncMeta.mapHash)
+          const remote = await downloadProject(syncMeta.cloudId, syncMeta.mapHash, false)
           if (remote) {
             set({
               syncConflict: {

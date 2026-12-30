@@ -1,6 +1,14 @@
+import { parseControlId } from '../lib/courseUtils'
 import type { Control, ControlType, MapPoint } from '../types'
 import type { SetState, GetState, StoreHelpers } from './types'
-import { defaultControlLabel } from '../lib/courseUtils'
+import { clearMatch } from '../lib/mapFeatures'
+import { defaultControlLabel, syncLoopVariations } from '../lib/courseUtils'
+
+function setFeature(c: Control, feature: string | undefined): Control {
+  const description = { ...c.description, feature }
+  const empty = Object.values(description).every(v => v === undefined)
+  return { ...c, description: empty ? undefined : description, autoFeature: feature ? true : undefined }
+}
 
 function nextControlCode(controls: Control[], skipCodes?: number[]): number {
   const used = new Set(controls.filter(c => c.type === 'control').map(c => c.code))
@@ -66,6 +74,10 @@ export function createControlsSlice(_set: SetState, get: GetState, h: StoreHelpe
         const course = p.courses.find(c => c.id === courseId)
         if (course) {
           course.controls.forEach(cc => { if (cc.controlId === controlId) cc.controlId = newControl.id })
+          course.loops?.forEach(l => {
+            if (l.forkControlId === controlId) l.forkControlId = newControl.id
+            if (l.forkControlId2 === controlId) l.forkControlId2 = newControl.id
+          })
         }
       }, `Split control ${code}`)
       return ok ? newControl : null
@@ -88,6 +100,7 @@ export function createControlsSlice(_set: SetState, get: GetState, h: StoreHelpe
         p.controls = p.controls.filter(c => c.id !== id)
         p.courses.forEach(course => {
           course.controls = course.controls.filter(cc => cc.controlId !== id)
+          syncLoopVariations(course)
         })
       }, `Delete ${defaultControlLabel(ctrl)}`)
       if (!ok) return
@@ -96,17 +109,26 @@ export function createControlsSlice(_set: SetState, get: GetState, h: StoreHelpe
       }))
     },
 
-    updateControlCode: (id: string, code: number) => {
+    updateControlId: (id: string, text: string) => {
       const { project } = get()
-      if (!project) return
-      const existing = project.controls.find(c => c.id !== id && c.code === code && c.type === 'control')
-      if (existing) return
-      const old = project.controls.find(c => c.id === id)
+      const old = project?.controls.find(c => c.id === id)
+      const parsed = parseControlId(text)
+      if (!project || !old || !parsed) return
+      const newId = 'label' in parsed ? parsed.label : String(parsed.code)
+      if (newId === defaultControlLabel(old)) return
+      // IDs are compared as displayed (and exported), across all types.
+      const key = newId.toUpperCase()
+      if (project.controls.some(c => c.id !== id && defaultControlLabel(c).toUpperCase() === key)) return
       h.mutateProject(p => {
         const c = p.controls.find(c => c.id === id)
         if (!c) return false
-        c.code = code
-      }, `Renumber ${old?.code ?? '?'} → ${code}`)
+        if ('label' in parsed) {
+          c.label = parsed.label
+        } else {
+          c.code = parsed.code
+          delete c.label
+        }
+      }, `Renumber ${defaultControlLabel(old)} → ${newId}`)
     },
 
     updateControlLabel: (id: string, label: string) => {
@@ -131,10 +153,59 @@ export function createControlsSlice(_set: SetState, get: GetState, h: StoreHelpe
         if (!c) return false
         if (!c.description) c.description = {}
         ;(c.description as Record<string, string | undefined>)[field] = value
+        if (field === 'feature') c.autoFeature = false
         if (Object.values(c.description).every(v => v === undefined)) {
           c.description = undefined
         }
       }, `Edit description ${ctrlName(id)}`)
+    },
+
+    // Called after a control is placed or moved. Only fills in a clear match,
+    // and never touches a feature the user chose or cleared. No undo entry of
+    // its own: it belongs to the placement or move that triggered it.
+    autoFillDescription: async (controlId: string) => {
+      const find = () => get().project?.controls.find(c => c.id === controlId)
+      const mayFill = (c: Control) => c.type !== 'finish' && (c.autoFeature ?? !c.description?.feature)
+      const control = find()
+      if (!control || !mayFill(control)) return
+      const { x, y } = control.position
+      const index = await get().ensureFeatureIndex()
+      if (!index) return
+      // The first call waits for the map to be read; the control may have been
+      // edited, moved, undone or closed by now.
+      const current = find()
+      if (!current || !mayFill(current) || current.position.x !== x || current.position.y !== y) return
+      const feature = clearMatch(index.suggest(current.position))?.code
+      if (feature === current.description?.feature) return
+      h.mutateProjectSilent(p => {
+        p.controls = p.controls.map(c => (c.id === controlId ? setFeature(c, feature) : c))
+      })
+    },
+
+    // Fills every control without a feature that has a clear match. An explicit
+    // request, so it includes features the user cleared earlier. Null when the
+    // map has no symbols we know, so there is nothing to go by.
+    bulkAutoFillDescriptions: async () => {
+      const index = await get().ensureFeatureIndex()
+      const { project } = get()
+      if (!index?.features.length || !project) return null
+      const result = { filled: 0, unclear: 0, empty: 0 }
+      const fills = new Map<string, string>()
+      for (const c of project.controls) {
+        if (c.type === 'finish' || c.description?.feature) continue
+        const suggestions = index.suggest(c.position)
+        const match = clearMatch(suggestions)
+        if (match) fills.set(c.id, match.code)
+        else if (suggestions.length > 0) result.unclear++
+        else result.empty++
+      }
+      if (fills.size > 0) {
+        const ok = h.mutateProject(p => {
+          p.controls = p.controls.map(c => (fills.has(c.id) ? setFeature(c, fills.get(c.id)) : c))
+        }, `Auto-fill ${fills.size} descriptions`)
+        if (ok) result.filled = fills.size
+      }
+      return result
     },
 
     updateSkipCodes: (codes: number[]) => {
@@ -147,7 +218,8 @@ export function createControlsSlice(_set: SetState, get: GetState, h: StoreHelpe
     reassignControlIds: () => {
       h.mutateProject(p => {
         const skip = new Set(p.skipCodes)
-        const regulars = p.controls.filter(c => c.type === 'control').sort((a, b) => a.code - b.code)
+        // Custom text IDs are left alone; only numbered controls are renumbered.
+        const regulars = p.controls.filter(c => c.type === 'control' && !c.label).sort((a, b) => a.code - b.code)
         let code = 31
         for (const ctrl of regulars) {
           while (skip.has(code)) code++

@@ -40,7 +40,8 @@ type Screen = 'home' | 'editor' | 'about'
 
 function hasUnsyncedChanges(): boolean {
   const { project, syncStatus, cloudUser, projectRevision, loadedRevision } = useStore.getState()
-  return !!(project && cloudUser && syncStatus !== 'synced' && projectRevision !== loadedRevision)
+  // Only OCAD projects can sync; others are complete once saved locally.
+  return !!(project && project.map.type === 'ocad' && cloudUser && syncStatus !== 'synced' && projectRevision !== loadedRevision)
 }
 
 function UnsavedDialog({ onSync, onDiscard, onCancel }: { onSync: () => void; onDiscard: () => void; onCancel: () => void }) {

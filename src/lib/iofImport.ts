@@ -38,7 +38,7 @@ function parseXml(xmlString: string): Document {
   return doc
 }
 
-function parseIofCode(
+export function parseIofCode(
   codeStr: string,
   type: ControlType,
   nextCode: { value: number },
@@ -55,8 +55,10 @@ function parseIofCode(
     const label = !m && !/^\d+$/.test(codeStr) ? codeStr : undefined
     return { code, label }
   }
-  const num = parseInt(codeStr)
-  if (!isNaN(num)) return { code: num }
+  if (/^\d+$/.test(codeStr)) return { code: parseInt(codeStr) }
+  // "31A": keep the full text as label, and 31 as the code for sorting.
+  const prefix = codeStr.match(/^\d+/)
+  if (prefix) return { code: parseInt(prefix[0]), label: codeStr }
   return { code: nextCode.value++, label: codeStr }
 }
 

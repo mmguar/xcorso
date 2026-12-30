@@ -9,22 +9,22 @@ import type { Control, EventSpec } from '../../types'
 
 const EMPTY_CODES: number[] = []
 
-function ControlCodeInput({ control }: { control: Control }) {
-  const updateControlCode = useStore(s => s.updateControlCode)
-  const [val, setVal] = useState(String(control.code))
+function ControlIdInput({ control }: { control: Control }) {
+  const updateControlId = useStore(s => s.updateControlId)
+  const [val, setVal] = useState(defaultControlLabel(control))
 
   function commit() {
-    const n = parseInt(val)
-    if (!isNaN(n) && n > 0) {
-      updateControlCode(control.id, n)
-    }
-    setVal(String(control.code))
+    updateControlId(control.id, val)
+    // Reverts rejected input; an accepted change remounts via key.
+    setVal(defaultControlLabel(control))
   }
 
   return (
     <input
       type="text"
-      inputMode="numeric"
+      autoCapitalize="characters"
+      autoCorrect="off"
+      spellCheck={false}
       value={val}
       onClick={e => e.stopPropagation()}
       onChange={e => setVal(e.target.value)}
@@ -353,9 +353,9 @@ export function ControlsPanel() {
                   <td className={`py-1.5 px-1 font-medium uppercase ${typeColor}`}>{typeLabel}</td>
                   <td className="py-1.5 px-1 font-mono font-semibold text-gray-700">
                     {locked ? (
-                      control.type === 'control' ? control.code : (control.label ?? defaultControlLabel(control))
+                      defaultControlLabel(control)
                     ) : control.type === 'control' ? (
-                      <ControlCodeInput key={`${control.id}-${control.code}`} control={control} />
+                      <ControlIdInput key={`${control.id}-${defaultControlLabel(control)}`} control={control} />
                     ) : (
                       <ControlLabelInput key={`${control.id}-${control.label ?? ''}`} control={control} />
                     )}
