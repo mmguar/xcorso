@@ -1049,7 +1049,7 @@ function TapedRouteRow({ distText, mode, onSetMode, showExtraCol, locked }: {
 function FillFromMapButton() {
   const t = useT()
   const bulkAutoFill = useStore(s => s.bulkAutoFillDescriptions)
-  const [result, setResult] = useState<{ filled: number; unclear: number; empty: number } | null>(null)
+  const [result, setResult] = useState<string | null>(null)
   useEffect(() => {
     if (!result) return
     const timer = setTimeout(() => setResult(null), 5000)
@@ -1059,7 +1059,14 @@ function FillFromMapButton() {
   return (
     <span className="relative">
       <button
-        onClick={async () => setResult(await bulkAutoFill())}
+        onClick={async () => {
+          const r = await bulkAutoFill()
+          setResult(!r ? t('controlDesc.fillUnsupported') : [
+            t('controlDesc.fillFilled', { count: r.filled }),
+            r.unclear > 0 && t('controlDesc.fillUnclear', { count: r.unclear }),
+            r.empty > 0 && t('controlDesc.fillEmpty', { count: r.empty }),
+          ].filter(Boolean).join(', '))
+        }}
         className="text-[10px] text-orange-600 hover:text-orange-800 whitespace-nowrap"
         title={t('controlDesc.fillFromMap')}
       >
@@ -1067,11 +1074,7 @@ function FillFromMapButton() {
       </button>
       {result && (
         <span className="absolute top-full right-0 mt-0.5 bg-white border border-gray-200 rounded shadow-sm px-1.5 py-0.5 text-[9px] text-gray-500 whitespace-nowrap z-20">
-          {[
-            t('controlDesc.fillFilled', { count: result.filled }),
-            result.unclear > 0 && t('controlDesc.fillUnclear', { count: result.unclear }),
-            result.empty > 0 && t('controlDesc.fillEmpty', { count: result.empty }),
-          ].filter(Boolean).join(', ')}
+          {result}
         </span>
       )}
     </span>

@@ -3,7 +3,7 @@ import { readFileSync } from 'fs'
 import JSZip from 'jszip'
 import { buildFeatureIndex, clearMatch } from './mapFeatures'
 import type { FeatureIndex, Suggestion } from './mapFeatures'
-import { lookupIsom } from './isomToIof'
+import { lookupIsom, usesOldSymbolSet } from './isomToIof'
 import { getSymbol } from './iofSymbols'
 import type { Project } from '../types'
 
@@ -11,8 +11,10 @@ describe('lookupIsom', () => {
   it('every mapped code is a column D symbol', () => {
     for (let sym = 100000; sym < 800000; sym += 100) {
       for (const kind of ['point', 'line', 'area'] as const) {
-        const code = lookupIsom(sym, kind)?.code
-        if (code) expect(getSymbol(code)?.column, `${sym} → ${code}`).toBe('D')
+        for (const oldSet of [false, true]) {
+          const code = lookupIsom(sym, kind, oldSet)?.code
+          if (code) expect(getSymbol(code)?.column, `${sym} → ${code}`).toBe('D')
+        }
       }
     }
   })
@@ -25,6 +27,8 @@ describe('lookupIsom', () => {
     [521001, 'area', 'Building'],
     [532000, 'line', 'Stairway'],
     [512200, 'line', 'Tunnel'],
+    [512200, 'point', 'Bridge'],
+    [522100, 'area', 'Building pass-through'],
     [203001, 'point', 'Cave'],
     [410002, 'line', 'Linear thicket'],
     [403000, 'area', 'Open land'],
@@ -39,6 +43,31 @@ describe('lookupIsom', () => {
     [210001, 'point'], // single dot of stony ground
   ] as const)('%i is not a control feature', (sym, kind) => {
     expect(lookupIsom(sym, kind)).toBeUndefined()
+  })
+})
+
+describe('older symbol sets', () => {
+  it.each([
+    [206000, 'point', 'Boulder'],
+    [418000, 'point', 'Standard Tree'],
+    [521000, 'line', 'Stone wall'],
+    [522000, 'line', 'Fence'],
+    [526000, 'area', 'Building'],
+    [526200, 'area', 'Building pass-through'],
+    [537000, 'point', 'Boundary stone, Cairn'],
+    [305000, 'line', 'River, stream'],
+  ] as const)('%i (%s) is %s', (sym, kind, name) => {
+    expect(getSymbol(lookupIsom(sym, kind, true)!.code)?.name).toBe(name)
+  })
+
+  it('are told apart by what the numbers are used for', () => {
+    const [POINT, LINE, AREA] = [1, 2, 3]
+    expect(usesOldSymbolSet([{ symNum: 521000, type: LINE }, { symNum: 526000, type: AREA }])).toBe(true)
+    expect(usesOldSymbolSet([{ symNum: 206000, type: POINT }])).toBe(true)
+    expect(usesOldSymbolSet([{ symNum: 521000, type: AREA }, { symNum: 526000, type: POINT }])).toBe(false)
+    // A current map with a leftover or custom 526 area is still current.
+    expect(usesOldSymbolSet([{ symNum: 521000, type: AREA }, { symNum: 526001, type: AREA }])).toBe(false)
+    expect(usesOldSymbolSet([])).toBe(false)
   })
 })
 

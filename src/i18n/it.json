@@ -434,6 +434,7 @@
   "controlDesc.fillFilled": "{{count}} compilate",
   "controlDesc.fillUnclear": "{{count}} senza corrispondenza chiara",
   "controlDesc.fillEmpty": "{{count}} senza elementi vicini",
+  "controlDesc.fillUnsupported": "I simboli di questa carta non sono riconosciuti",
   "common.cancel": "Annulla",
   "common.delete": "Cancella",
   "common.reset": "Ripristina",
